@@ -228,6 +228,22 @@ class TestScraperProductionStorage(unittest.TestCase):
         self.assertEqual(by_key["C:754928"][3], 480.0)
         self.assertEqual(by_key["H:91551"][5], 5)
 
+    def test_parse_admit_one_seats_excludes_wheelchair_and_spacers(self):
+        html = """
+        <script>
+        var GlobalColumnData = [[
+          [0, '1', 'O', 0, '3', 0, 0, 255, 0, 0, 0, 1, '000000', 0, 'A'],
+          [1, '2', 'X', -1, '3', 0, 0, 255, 0, 0, 0, 1, '000000', 0, 'A'],
+          [2, '3', 'X', -1, '3', 0, 0, 255, 0, 0, 0, 1, '000000', 0, 'A'],
+          [3, '',  'O', -1, '',  0, 0, 0,   0, 0, 0, 0, '000000', 0, 'A'],
+          [4, '4', 'X', -1, '4', 0, 0, 255, 1, 0, 0, 1, '000000', 0, 'A']
+        ]];
+        </script>
+        """
+        total, sold = scraper.parse_admit_one_seats(html)
+        self.assertEqual(total, 3)
+        self.assertEqual(sold, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
