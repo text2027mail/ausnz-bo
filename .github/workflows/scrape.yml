@@ -92,6 +92,9 @@ jobs:
           ENABLE_STATE_NZ: "1"
           ENABLE_NZ_INDY: "1"
           ENABLE_LIMELIGHT: "1"
+          ENABLE_FOCAL_POINT: "1"
+          ENABLE_CINEMA_NOVA: "1"
+          ENABLE_CINEPLEX: "1"
           ENABLE_PALACE: "1"
           DEFAULT_ATP: "24.0"
           GITHUB_RUN_ID: ${{ github.run_id }}
