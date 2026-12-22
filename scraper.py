@@ -1203,53 +1203,391 @@ def probe_blocked_chain(code: str, name: str, country: str, url: str, env_proxy_
 
 
 # ==================================================================
-#  STORAGE (merge + save compact day-wise JSON)
+#  STORAGE — Production-grade merge, atomic write, guaranteed
+#  advance -> boxoffice rollover & disk-wide aggregation
 # ==================================================================
-def merge_and_save(path: str, new_records: List[List]) -> None:
-    existing: Dict[str, List] = {}
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                for r in data:
-                    if isinstance(r, list) and len(r) >= 7:
-                        existing[f"{r[IDX_SRC]}:{r[IDX_ID]}"] = r
-        except Exception as e:
-            log(f"Read failed {path}: {e} — starting fresh", "WARN")
-            existing = {}
+DATE_FILE_RE = re.compile(r"^(\d{4})[/\\](\d{2}-\d{2})\.json$")
 
-    added = updated = 0
-    for rec in new_records:
-        key = f"{rec[IDX_SRC]}:{rec[IDX_ID]}"
-        if key in existing:
-            old = existing[key]
-            old[IDX_MOVIE] = rec[IDX_MOVIE]
-            old[IDX_TIME] = rec[IDX_TIME]
-            old[IDX_GROSS] = rec[IDX_GROSS]
-            old[IDX_SEATS] = rec[IDX_SEATS]
-            old[IDX_SOLD] = rec[IDX_SOLD]
-            updated += 1
+
+def get_data_base() -> str:
+    """Base directory holding boxoffice/advance/status folders (e.g. '.' or 'data-repo')."""
+    base = os.environ.get("DATA_BASE", ".").strip()
+    return base or "."
+
+
+def date_to_path(country_dir: str, bucket: str, date_str: str) -> str:
+    """Return '<DATA_BASE>/<country_dir> <bucket>/YYYY/MM-DD.json'."""
+    return os.path.join(get_data_base(), f"{country_dir} {bucket}", date_str[:4], f"{date_str[5:]}.json")
+
+
+def load_records_map(path: str) -> Tuple[Dict[str, List], bool]:
+    """
+    Load a compact day-wise JSON file into a dict keyed by 'SRC:ID'.
+    Returns (records_map, loaded_ok).
+    """
+    records: Dict[str, List] = {}
+    if not os.path.exists(path):
+        return records, True
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            log(f"Unexpected non-list JSON in {path}", "WARN")
+            return records, False
+        for r in data:
+            if isinstance(r, list) and len(r) >= 7:
+                key = f"{str(r[IDX_SRC]).strip().upper()}:{r[IDX_ID]}"
+                records[key] = [
+                    str(r[IDX_MOVIE] or ""),
+                    r[IDX_ID],
+                    str(r[IDX_TIME] or ""),
+                    round(float(r[IDX_GROSS] or 0.0), 2),
+                    int(r[IDX_SEATS] or 0),
+                    int(r[IDX_SOLD] or 0),
+                    str(r[IDX_SRC]).strip().upper(),
+                ]
+        return records, True
+    except Exception as e:
+        log(f"Read failed {path}: {e}", "WARN")
+        return records, False
+
+
+def merge_record(old: List, new: List) -> Tuple[List, bool]:
+    """
+    Safely merge a newly fetched record into an existing stored record.
+
+    Production guarantees:
+      * Never wipes previously recorded real sales (old_sold > 0) with a
+        degraded zero-sales fallback (new_sold == 0 and new_gross == 0).
+      * Upgrades gross if a session moves from SeatsAvailable fallback to real pricing.
+      * Allows genuine live updates including small ticket refunds (new_sold > 0).
+    """
+    merged = list(old)
+    changed = False
+
+    new_movie = str(new[IDX_MOVIE] or "").strip()
+    new_time = str(new[IDX_TIME] or "").strip()
+    if new_movie and new_movie != merged[IDX_MOVIE]:
+        merged[IDX_MOVIE] = new_movie
+        changed = True
+    if new_time and new_time != merged[IDX_TIME]:
+        merged[IDX_TIME] = new_time
+        changed = True
+
+    old_gross = round(float(old[IDX_GROSS] or 0.0), 2)
+    old_seats = int(old[IDX_SEATS] or 0)
+    old_sold = int(old[IDX_SOLD] or 0)
+
+    new_gross = round(float(new[IDX_GROSS] or 0.0), 2)
+    new_seats = int(new[IDX_SEATS] or 0)
+    new_sold = int(new[IDX_SOLD] or 0)
+
+    is_degraded_fallback = (old_sold > 0 and new_sold == 0 and new_gross == 0.0)
+    if is_degraded_fallback:
+        return merged, changed
+
+    # Preserve higher seat capacity when a fallback only had SeatsAvailable
+    target_seats = new_seats if (new_seats > 0 or old_seats == 0) else old_seats
+    if new_sold == old_sold and new_gross == 0.0 and old_gross > 0.0:
+        target_gross = old_gross
+        target_seats = max(old_seats, new_seats)
+    else:
+        target_gross = new_gross
+
+    if target_gross != old_gross:
+        merged[IDX_GROSS] = target_gross
+        changed = True
+    if target_seats != old_seats:
+        merged[IDX_SEATS] = target_seats
+        changed = True
+    if new_sold != old_sold:
+        merged[IDX_SOLD] = new_sold
+        changed = True
+
+    return merged, changed
+
+
+def write_json_atomic(path: str, payload, *, indent: Optional[int] = None) -> None:
+    """Write JSON atomically via temp file + os.replace to prevent partial files."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        if indent is None:
+            json.dump(payload, f, separators=(",", ":"), ensure_ascii=False)
         else:
-            existing[key] = rec
+            json.dump(payload, f, indent=indent, ensure_ascii=False)
+    os.replace(tmp_path, path)
+
+
+def sorted_records(records_map: Dict[str, List]) -> List[List]:
+    return sorted(
+        records_map.values(),
+        key=lambda r: (str(r[IDX_TIME] or ""), str(r[IDX_SRC] or ""), str(r[IDX_ID])),
+    )
+
+
+def merge_and_save(
+    path: str,
+    new_records: List[List],
+    seed_records: Optional[List[List]] = None,
+) -> Dict:
+    """
+    Merge existing file + optional seed_records (e.g., from advance/) + new_records.
+    Always writes deterministically sorted JSON when any record is added/updated or file is missing.
+    """
+    file_existed = os.path.exists(path)
+    existing, loaded_ok = load_records_map(path)
+
+    # Guard against overwriting a corrupted existing file with empty data
+    if file_existed and not loaded_ok and not new_records and not seed_records:
+        return {"path": path, "added": 0, "updated": 0, "rolledOver": 0, "total": 0, "written": False}
+
+    added = updated = rolled_over = 0
+
+    # 1. Seed from advance/ first so NO advance show is ever missed in boxoffice/
+    for rec in seed_records or []:
+        if not isinstance(rec, list) or len(rec) < 7:
+            continue
+        norm_rec = [
+            str(rec[IDX_MOVIE] or ""),
+            rec[IDX_ID],
+            str(rec[IDX_TIME] or ""),
+            round(float(rec[IDX_GROSS] or 0.0), 2),
+            int(rec[IDX_SEATS] or 0),
+            int(rec[IDX_SOLD] or 0),
+            str(rec[IDX_SRC]).strip().upper(),
+        ]
+        key = f"{norm_rec[IDX_SRC]}:{norm_rec[IDX_ID]}"
+        if key in existing:
+            merged, changed = merge_record(existing[key], norm_rec)
+            if changed:
+                existing[key] = merged
+                updated += 1
+        else:
+            existing[key] = norm_rec
+            rolled_over += 1
+
+    # 2. Merge live newly fetched records
+    for rec in new_records:
+        if not isinstance(rec, list) or len(rec) < 7:
+            continue
+        norm_rec = [
+            str(rec[IDX_MOVIE] or ""),
+            rec[IDX_ID],
+            str(rec[IDX_TIME] or ""),
+            round(float(rec[IDX_GROSS] or 0.0), 2),
+            int(rec[IDX_SEATS] or 0),
+            int(rec[IDX_SOLD] or 0),
+            str(rec[IDX_SRC]).strip().upper(),
+        ]
+        key = f"{norm_rec[IDX_SRC]}:{norm_rec[IDX_ID]}"
+        if key in existing:
+            merged, changed = merge_record(existing[key], norm_rec)
+            if changed:
+                existing[key] = merged
+                updated += 1
+        else:
+            existing[key] = norm_rec
             added += 1
 
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(list(existing.values()), f, separators=(",", ":"), ensure_ascii=False)
-    log(f"{path}: +{added} new, ~{updated} updated, total {len(existing)}", "OK")
+    written = False
+    if existing and (not file_existed or added > 0 or updated > 0 or rolled_over > 0):
+        write_json_atomic(path, sorted_records(existing), indent=None)
+        written = True
+
+    total_sold = sum(int(r[IDX_SOLD] or 0) for r in existing.values())
+    total_gross = round(sum(float(r[IDX_GROSS] or 0.0) for r in existing.values()), 2)
+    log(
+        f"{path}: +{added} new, +{rolled_over} rolled, ~{updated} updated, "
+        f"total={len(existing)}, sold={total_sold}, gross=${total_gross:.2f}"
+        + (" [saved]" if written else " [unchanged]"),
+        "OK",
+    )
+    return {
+        "path": path,
+        "added": added,
+        "updated": updated,
+        "rolledOver": rolled_over,
+        "total": len(existing),
+        "sold": total_sold,
+        "gross": total_gross,
+        "written": written,
+    }
 
 
-def save_run_status(chain_statuses: List[Dict]) -> None:
-    os.makedirs("status", exist_ok=True)
-    payload = {
+def list_bucket_files(country_dir: str, bucket: str) -> Dict[str, str]:
+    """Return { 'YYYY-MM-DD': path } for all JSON files inside '<DATA_BASE>/<country_dir> <bucket>/'."""
+    root = os.path.join(get_data_base(), f"{country_dir} {bucket}")
+    found: Dict[str, str] = {}
+    if not os.path.isdir(root):
+        return found
+    for year_name in sorted(os.listdir(root)):
+        year_dir = os.path.join(root, year_name)
+        if not os.path.isdir(year_dir) or not year_name.isdigit() or len(year_name) != 4:
+            continue
+        for fname in sorted(os.listdir(year_dir)):
+            if not fname.endswith(".json"):
+                continue
+            stem = fname[:-5]
+            if re.match(r"^\d{2}-\d{2}$", stem):
+                found[f"{year_name}-{stem}"] = os.path.join(year_dir, fname)
+    return found
+
+
+def reconcile_and_save_country(
+    country_key: str,
+    country_dir: str,
+    today_str: str,
+    live_records: List[List],
+    prune_rolled_advance: bool = False,
+) -> Dict:
+    """
+    Production routing & rollover engine:
+      1. Routes live records with date == today -> '<country> boxoffice/YYYY/MM-DD.json'
+      2. Routes live records with date >  today -> '<country> advance/YYYY/MM-DD.json'
+      3. Scans ALL existing '<country> advance/YYYY/MM-DD.json' where date <= today
+         (including today AND any missed past dates from skipped CI runs!) and guarantees
+         every single show from advance is merged into '<country> boxoffice/YYYY/MM-DD.json'.
+      4. Optionally removes rolled-over advance files only when PRUNE_ROLLED_ADVANCE=1.
+    """
+    live_by_date: Dict[str, List[List]] = defaultdict(list)
+    for rec in live_records:
+        d = str(rec[IDX_TIME] or "").split("T")[0].strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+            live_by_date[d].append(rec)
+
+    advance_files = list_bucket_files(country_dir, "advance")
+    rollover_dates = sorted(d for d in advance_files if d <= today_str)
+    all_boxoffice_dates = sorted(
+        set(rollover_dates) | {d for d in live_by_date if d == today_str}
+    )
+    all_advance_dates = sorted(d for d in live_by_date if d > today_str)
+
+    stats = {
+        "country": country_key,
+        "today": today_str,
+        "liveRecords": len(live_records),
+        "boxofficeFilesTouched": 0,
+        "advanceFilesTouched": 0,
+        "added": 0,
+        "updated": 0,
+        "rolledOver": 0,
+        "filesWritten": [],
+    }
+
+    # A) Box office dates (today + any advance dates <= today)
+    for date_str in all_boxoffice_dates:
+        seed_records: List[List] = []
+        adv_path = advance_files.get(date_str)
+        if adv_path:
+            adv_map, _ = load_records_map(adv_path)
+            seed_records = list(adv_map.values())
+            log(
+                f"ROLLOVER[{country_key}] {date_str}: seeding {len(seed_records)} "
+                f"advance show(s) into boxoffice",
+                "STEP",
+            )
+
+        bo_path = date_to_path(country_dir, "boxoffice", date_str)
+        res = merge_and_save(bo_path, live_by_date.get(date_str, []), seed_records=seed_records)
+        stats["added"] += res["added"]
+        stats["updated"] += res["updated"]
+        stats["rolledOver"] += res["rolledOver"]
+        if res["written"]:
+            stats["boxofficeFilesTouched"] += 1
+            stats["filesWritten"].append(os.path.relpath(bo_path, get_data_base()))
+
+        if prune_rolled_advance and adv_path and os.path.exists(adv_path) and date_str < today_str:
+            os.remove(adv_path)
+            log(f"PRUNED rolled advance file: {adv_path}", "INFO")
+
+    # B) Advance dates (strictly future: date > today)
+    for date_str in all_advance_dates:
+        adv_path = date_to_path(country_dir, "advance", date_str)
+        res = merge_and_save(adv_path, live_by_date[date_str])
+        stats["added"] += res["added"]
+        stats["updated"] += res["updated"]
+        if res["written"]:
+            stats["advanceFilesTouched"] += 1
+            stats["filesWritten"].append(os.path.relpath(adv_path, get_data_base()))
+
+    return stats
+
+
+def build_disk_summary() -> Dict:
+    """Aggregate totals across ALL boxoffice/ and advance/ JSON files currently on disk."""
+    summary: Dict[str, Dict] = {}
+    for country_key, cfg in COUNTRIES.items():
+        cdir = cfg["dir"]
+        c_summary: Dict[str, Dict] = {"boxoffice": {}, "advance": {}}
+        totals = {"shows": 0, "seats": 0, "sold": 0, "gross": 0.0, "files": 0}
+
+        for bucket in ("boxoffice", "advance"):
+            for date_str, fpath in sorted(list_bucket_files(cdir, bucket).items()):
+                rec_map, _ = load_records_map(fpath)
+                shows = len(rec_map)
+                seats = sum(int(r[IDX_SEATS] or 0) for r in rec_map.values())
+                sold = sum(int(r[IDX_SOLD] or 0) for r in rec_map.values())
+                gross = round(sum(float(r[IDX_GROSS] or 0.0) for r in rec_map.values()), 2)
+                occ = round((sold / seats * 100.0) if seats > 0 else 0.0, 2)
+                c_summary[bucket][date_str] = {
+                    "shows": shows,
+                    "seats": seats,
+                    "sold": sold,
+                    "gross": gross,
+                    "occupancy": occ,
+                }
+                totals["shows"] += shows
+                totals["seats"] += seats
+                totals["sold"] += sold
+                totals["gross"] = round(totals["gross"] + gross, 2)
+                totals["files"] += 1
+
+        totals["occupancy"] = round(
+            (totals["sold"] / totals["seats"] * 100.0) if totals["seats"] > 0 else 0.0, 2
+        )
+        summary[country_key] = {"totals": totals, **c_summary}
+    return summary
+
+
+def save_run_status(chain_statuses: List[Dict], country_stats: List[Dict]) -> None:
+    status_dir = os.path.join(get_data_base(), "status")
+    os.makedirs(status_dir, exist_ok=True)
+    total_added = sum(s["added"] for s in country_stats)
+    total_updated = sum(s["updated"] for s in country_stats)
+    total_rolled = sum(s["rolledOver"] for s in country_stats)
+    files_written = [p for s in country_stats for p in s["filesWritten"]]
+    disk_summary = build_disk_summary()
+
+    latest_payload = {
         "updatedAt": datetime.now(timezone.utc).isoformat(),
+        "githubRunId": os.environ.get("GITHUB_RUN_ID", ""),
         "defaultAtp": ATP,
+        "totals": {
+            "added": total_added,
+            "updated": total_updated,
+            "rolledOver": total_rolled,
+            "filesWritten": len(files_written),
+        },
+        "filesWritten": files_written,
+        "countries": country_stats,
         "chains": chain_statuses,
     }
-    with open(os.path.join("status", "latest.json"), "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-    log("status/latest.json updated", "OK")
+    write_json_atomic(os.path.join(status_dir, "latest.json"), latest_payload, indent=2)
+
+    summary_payload = {
+        "updatedAt": latest_payload["updatedAt"],
+        "countries": disk_summary,
+    }
+    write_json_atomic(os.path.join(status_dir, "summary.json"), summary_payload, indent=2)
+    log(
+        f"{os.path.join(status_dir, 'latest.json')} + summary.json updated "
+        f"(+{total_added} new, +{total_rolled} rolled, ~{total_updated} updated, "
+        f"{len(files_written)} data files written)",
+        "OK",
+    )
 
 
 # ==================================================================
@@ -1257,17 +1595,25 @@ def save_run_status(chain_statuses: List[Dict]) -> None:
 # ==================================================================
 def main():
     started = time.time()
+    prune_rolled = os.environ.get("PRUNE_ROLLED_ADVANCE", "0").strip() == "1"
+    target_date_override = os.environ.get("TARGET_DATE", "").strip()
     log(
-        f"Merged AU+NZ scraper v2 starting | Python {sys.version.split()[0]} "
-        f"| curl_cffi={'yes' if cffi_requests else 'no'} | fallback ATP={ATP}",
+        f"Merged AU+NZ scraper v3 (production rollover) starting | Python {sys.version.split()[0]} "
+        f"| DATA_BASE={get_data_base()} | curl_cffi={'yes' if cffi_requests else 'no'} "
+        f"| fallback ATP={ATP} | prune={prune_rolled}",
         "STEP",
     )
     chain_statuses: List[Dict] = []
+    country_stats: List[Dict] = []
 
     for country_key in ("AU", "NZ"):
         cfg = COUNTRIES[country_key]
         tz = get_tz(country_key)
-        today = datetime.now(tz).strftime("%Y-%m-%d")
+        today = (
+            target_date_override
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", target_date_override)
+            else datetime.now(tz).strftime("%Y-%m-%d")
+        )
         log(f"════════ {cfg['label']} ({country_key}) | today={today} ════════", "STEP")
 
         records: List[List] = []
@@ -1281,7 +1627,7 @@ def main():
             log(f"HOYTS[{country_key}] aborted: {e}", "ERR")
             chain_statuses.append({"chain": f"Hoyts {country_key}", "code": "H", "country": country_key, "ok": False, "shows": 0, "note": str(e)})
 
-        # 2. Event Cinemas (fixed repeated cinemaIds + 3-tier fetch + SeatsAvailable fallback)
+        # 2. Event Cinemas (exact event-new-working.py cloudscraper method)
         try:
             r, st = run_event(country_key)
             records += r
@@ -1346,27 +1692,17 @@ def main():
                 )
             )
 
-        if not records:
-            log(f"No {country_key} records fetched — existing files left untouched.", "WARN")
-            continue
+        # ALWAYS reconcile advance -> boxoffice even if live fetch returned 0 shows!
+        cstats = reconcile_and_save_country(
+            country_key=country_key,
+            country_dir=cfg["dir"],
+            today_str=today,
+            live_records=records,
+            prune_rolled_advance=prune_rolled,
+        )
+        country_stats.append(cstats)
 
-        by_date: Dict[str, List[List]] = defaultdict(list)
-        for rec in records:
-            d = (rec[IDX_TIME] or "").split("T")[0]
-            if d:
-                by_date[d].append(rec)
-
-        for date, recs in sorted(by_date.items()):
-            if date == today:
-                base = f"{cfg['dir']} boxoffice"
-            elif date > today:
-                base = f"{cfg['dir']} advance"
-            else:
-                continue
-            path = os.path.join(base, date[:4], f"{date[5:]}.json")
-            merge_and_save(path, recs)
-
-    save_run_status(chain_statuses)
+    save_run_status(chain_statuses, country_stats)
     log(f"Done in {time.time() - started:.1f}s", "OK")
 
 
