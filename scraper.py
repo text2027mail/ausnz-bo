@@ -1,32 +1,39 @@
 #!/usr/bin/env python3
 """
-Merged AU + NZ Indian Cinema Box Office & Advance Booking Scraper (v2).
+Merged AU + NZ Indian Cinema Box Office & Advance Booking Scraper (v6).
 
-Chains — LIVE 6/6 (Movies + Shows + Seats + Sold + Real Ticket Prices + Gross):
-  H - Hoyts AU & NZ          (cinemaapi + seat-map + REAL per-area ticket prices via /ticket/{cinemaId}/{sessionId}/)
-  S - Showbiz Cinemas AU     (Indy Systems GraphQL, single-call ticketsSold + seatsRemaining + real priceCard)
-  D - Dendy Cinemas AU       (Indy Systems GraphQL, single-call ticketsSold + seatsRemaining + real priceCard)
-  L - Limelight Cinemas AU   (Vista Browsing HTML + book.limelightcinemas.com.au Inertia + /api/seat-plan + /api/ticket-types)
+What's new in v6:
+  * Full display chain names in every JSON ("HOYTS", "Event Cinemas", ...) — no short codes
+  * INDIAN_TITLE_HINTS loaded from env (.env.example) with a built-in fallback
+  * Custom date override (CUSTOM_DATE_FILE > TARGET_DATE > today)
+  * build_summaries (movie summary files) merged into the same process
+  * All storage guarantees from test_scraper_storage.py still hold
 
-Chains — WORKING ON GITHUB ACTIONS (exact event-new-working.py method):
-  E - Event Cinemas AU & NZ  (cloudscraper stealth + brotli check + consistent headers + proxy rotation + repeated cinemaIds + SeatsAvailable fallback)
+Chains — LIVE (Movies + Shows + Seats + Sold + Real Ticket Prices + Gross):
+  HOYTS (AU & NZ)              — cinemaapi + seat-map + real per-area ticket prices
+  Showbiz Cinemas AU           — Indy Systems GraphQL
+  Dendy Cinemas AU             — Indy Systems GraphQL
+  Limelight Cinemas AU         — Vista Browsing + Inertia + /api/seat-plan + /api/ticket-types
+  Focal Point Cinema NZ        — Admit-One GlobalColumnData + /prices
+  Event Cinemas (AU & NZ)      — cloudscraper stealth + brotli
 
-Chains — PARTIAL / PROXY-READY (AU geo-fence or Cloudflare WAF; hooks ready for residential AU proxies):
-  P - Palace Cinemas AU      (Workers API + Next.js __NEXT_DATA__ sessions work anywhere; buy.palacecinemas.com.au/api/* requires AU proxy)
-  V - Village Cinemas AU     (Cloudflare 403 block on plain HTTP & headless Chromium; optional curl_cffi + VILLAGE_PROXIES hook)
-  R - Reading Cinemas AU/NZ  (S3 SPA HTML fallback + api.readingcinemas.com.au SSL alert 40; optional READING_PROXIES hook)
+Partial / proxy-ready:
+  Palace Cinemas AU, Village Cinemas AU, Reading Cinemas AU/NZ, IMAX Melbourne AU,
+  Cinema Nova AU, Cineplex QLD AU, plus NZ Indy independents
 
-Compact day-wise JSON output (backward-compatible schema):
-    australia boxoffice/YYYY/MM-DD.json
-    australia advance/YYYY/MM-DD.json
-    newzealand boxoffice/YYYY/MM-DD.json
-    newzealand advance/YYYY/MM-DD.json
+Compact day-wise JSON output:
+    <DATA_BASE>/australia boxoffice/YYYY/MM-DD.json
+    <DATA_BASE>/australia advance/YYYY/MM-DD.json
+    <DATA_BASE>/newzealand boxoffice/YYYY/MM-DD.json
+    <DATA_BASE>/newzealand advance/YYYY/MM-DD.json
 
-Record format (array of values, no keys):
-    [movie, id, time, gross, seats, sold, source]
-    source: "H" | "E" | "S" | "D" | "L" | "P" | "V" | "R"
+Record format (array, no keys):
+    [movie, id, time, gross, seats, sold, chain_display_name]
+
+Per-movie summary JSON (built automatically at end of run):
+    <DATA_BASE>/australia data/<slug>.json
+    <DATA_BASE>/newzealand data/<slug>.json
 """
-
 import ast
 import html as htmllib
 import json
@@ -46,11 +53,16 @@ try:
 except ImportError:
     ZoneInfo = None  # type: ignore
 
+try:
+    import yaml as _yaml
+except ImportError:
+    _yaml = None  # type: ignore
+
 import requests
 import cloudscraper
 
 try:
-    from curl_cffi import requests as cffi_requests  # Optional Chrome TLS impersonation
+    from curl_cffi import requests as cffi_requests
 except ImportError:
     cffi_requests = None  # type: ignore
 
@@ -119,7 +131,7 @@ INDY_CHAINS: Dict[str, Dict] = {
         "env_flag": "ENABLE_METRO",
     },
     "J": {
-        "label": "Majestic / Regional Cinemas",
+        "label": "Majestic Regional Cinemas",
         "country": "AU",
         "graphql_url": "https://api-au.indy.systems/graphql",
         "sites": [
@@ -189,31 +201,79 @@ INDY_CHAINS: Dict[str, Dict] = {
 }
 
 PALACE_LOCALITIES = [
-    "melbourne",
-    "sydney",
-    "brisbane",
-    "perth",
-    "canberra",
-    "byronBay",
-    "ballarat",
+    "melbourne", "sydney", "brisbane", "perth",
+    "canberra", "byronBay", "ballarat",
 ]
+
+
+# ------------------------------------------------------------------
+# 1b. Chain display names  (single source of truth)
+#     Records and summaries MUST use these names — never short codes.
+# ------------------------------------------------------------------
+CHAIN_DISPLAY_NAMES: Dict[str, str] = {
+    **{code: cfg["label"] for code, cfg in INDY_CHAINS.items()},
+    "H": "HOYTS",
+    "E": "Event Cinemas",
+    "L": "Limelight Cinemas",
+    "P": "Palace Cinemas",
+    "N": "Cinema Nova",
+    "Q": "Cineplex QLD",
+    "V": "Village Cinemas",
+    "R": "Reading Cinemas",
+    "I": "IMAX Melbourne",
+    "F": "Focal Point Cinema",
+}
+
+
+def chain_display(code: str) -> str:
+    """Short code -> display name (safe fallback)."""
+    return CHAIN_DISPLAY_NAMES.get(code, code)
+
+
+def normalize_chain_src(raw_src: str) -> str:
+    """
+    Normalize a chain source string into its canonical display name.
+    Accepts legacy short codes ('H', 'E', 'S') OR display names
+    ('HOYTS', 'Event Cinemas', 'Showbiz Cinemas') — case-insensitive.
+    """
+    s = str(raw_src or "").strip()
+    if not s:
+        return s
+    for display in CHAIN_DISPLAY_NAMES.values():
+        if s.lower() == display.lower():
+            return display
+    upper = s.upper()
+    if upper in CHAIN_DISPLAY_NAMES:
+        return CHAIN_DISPLAY_NAMES[upper]
+    return s
+
 
 # ------------------------------------------------------------------
 # 2. Global settings
 # ------------------------------------------------------------------
-KEYWORDS = {"hindi", "tamil", "telugu", "kannada", "malayalam", "punjabi", "bengali", "marathi", "gujarati"}
+KEYWORDS = {"hindi", "tamil", "telugu", "kannada", "malayalam",
+            "punjabi", "bengali", "marathi", "gujarati"}
 INDIAN_LANG_CODES = {"hi", "ta", "te", "kn", "ml", "pa", "bn", "mr", "gu"}
 CINE_INDIA_ATTR = "cine india"
 
-# Known current Indian releases whose titles may omit a language tag on some chains
-INDIAN_TITLE_HINTS = {
-    "drishyam: the conclusion",
-    "athimanoharam",
-    "king",
-    "dada",
-    "mayan chapter 1 - beyond the shadows",
-    "ramayana - rise of a legend",
-}
+
+def _load_indian_title_hints() -> Set[str]:
+    """Load INDIAN_TITLE_HINTS from env (comma-separated). Falls back to a
+    built-in default when the env var is unset or empty."""
+    raw = os.environ.get("INDIAN_TITLE_HINTS", "").strip()
+    if raw:
+        return {h.strip().lower() for h in raw.split(",") if h.strip()}
+    return {
+        "drishyam: the conclusion",
+        "athimanoharam",
+        "king",
+        "dada",
+        "mayan chapter 1 - beyond the shadows",
+        "ramayana - rise of a legend",
+    }
+
+
+INDIAN_TITLE_HINTS: Set[str] = _load_indian_title_hints()
 
 MAX_WORKERS_HOYTS = int(os.environ.get("MAX_WORKERS_HOYTS", "8"))
 MAX_WORKERS_EVENT = int(os.environ.get("MAX_WORKERS_EVENT", "6"))
@@ -225,8 +285,6 @@ RETRY_BACKOFF = 3.0
 EVENT_DAY_WINDOW = int(os.environ.get("EVENT_DAY_WINDOW", "3"))
 INDY_DAY_WINDOW = int(os.environ.get("INDY_DAY_WINDOW", "7"))
 EVENT_CINEMA_CHUNK = int(os.environ.get("EVENT_CINEMA_CHUNK", "0"))
-
-# Fallback ATP (AUD / NZD) only used when a session omits live ticket pricing (e.g., sold-out 410)
 ATP = float(os.environ.get("DEFAULT_ATP", "24.0"))
 
 IDX_MOVIE, IDX_ID, IDX_TIME, IDX_GROSS, IDX_SEATS, IDX_SOLD, IDX_SRC = range(7)
@@ -246,28 +304,389 @@ def get_tz(country_key: str):
 def log(msg: str, level: str = "INFO"):
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
     tag = {
-        "INFO": "INFO ",
-        "OK": "OK   ",
-        "WARN": "WARN ",
-        "ERR": "ERROR",
-        "STEP": "STEP ",
-        "NET": "NET  ",
-        "DATA": "DATA ",
+        "INFO": "INFO ", "OK": "OK   ", "WARN": "WARN ", "ERR": "ERROR",
+        "STEP": "STEP ", "NET": "NET  ", "DATA": "DATA ",
     }.get(level, "     ")
     print(f"[{ts}] {tag} {msg}", flush=True)
+
+
+# ------------------------------------------------------------------
+# 2b. Movie title parsing
+# ------------------------------------------------------------------
+LANG_CANONICAL: Dict[str, str] = {
+    "hindi": "Hindi", "tamil": "Tamil", "telugu": "Telugu", "kannada": "Kannada",
+    "malayalam": "Malayalam", "punjabi": "Punjabi", "bengali": "Bengali",
+    "marathi": "Marathi", "gujarati": "Gujarati", "odia": "Odia", "oriya": "Odia",
+    "assamese": "Assamese", "urdu": "Urdu", "bhojpuri": "Bhojpuri",
+}
+LANG_CODE_TO_NAME: Dict[str, str] = {
+    "hi": "Hindi", "ta": "Tamil", "te": "Telugu", "kn": "Kannada",
+    "ml": "Malayalam", "pa": "Punjabi", "bn": "Bengali", "mr": "Marathi",
+    "gu": "Gujarati", "or": "Odia", "as": "Assamese", "ur": "Urdu",
+    "bho": "Bhojpuri",
+}
+YEAR_TOKEN_RE = re.compile(r"^(19[2-9]\d|20[0-3]\d)$")
+META_NOISE_RE = re.compile(
+    r"^(?:"
+    r"eng(?:lish)?\s*sub(?:titles?|titled)?|with\s+(?:eng(?:lish)?\s*)?sub(?:titles?)?|"
+    r"no\s*sub(?:titles?)?|sub(?:titles?|titled)?|cc|oc|dub(?:bed)?|orig(?:inal)?|"
+    r"2d|3d|imax|4dx|dolby(?:\s*atmos)?|atmos|hfr|vmax|xtreme(?:screen)?|"
+    r"gold\s*class|lux|boutique|screenx|d-?box|luxe|re-?release|rerelease|"
+    r"special\s*(?:event|screening|edition)|anniversary(?:\s*edition)?|"
+    r"premiere|advance(?:\s*screening)?|unrated|uncut|extended(?:\s*edition)?|"
+    r"director'?s?\s*cut|eng(?:lish)?|audio|version|edition"
+    r")$",
+    re.I,
+)
+TRAILING_GROUP_RE = re.compile(r"\s*([(\[])([^()\[\]]+)([)\]])\s*$")
+TRAILING_DASH_RE = re.compile(r"^(.*?)\s+[-–—]\s+([^–—]+?)\s*$")
+TRAILING_COLON_YEAR_RE = re.compile(r"^(.*?)\s*:\s*(19[2-9]\d|20[0-3]\d)\s*$")
+
+
+def _classify_meta_token(token: str) -> Tuple[bool, Optional[int], List[str], bool]:
+    cleaned = re.sub(r"\s+", " ", (token or "").strip())
+    if not cleaned:
+        return False, None, [], False
+    low = cleaned.lower()
+    if YEAR_TOKEN_RE.match(low):
+        return True, int(low), [], False
+
+    langs: List[str] = []
+    subtitled = bool(re.search(r"\bsub(?:titles?|titled)?\b", low))
+    residual = low
+    for kw, canon in LANG_CANONICAL.items():
+        if re.search(rf"\b{re.escape(kw)}\b", residual):
+            if canon not in langs:
+                langs.append(canon)
+            residual = re.sub(rf"\b{re.escape(kw)}\b", " ", residual)
+    if langs:
+        residual = re.sub(
+            r"\b(?:eng(?:lish)?|with|no|sub(?:titles?|titled)?|dub(?:bed)?|orig(?:inal)?|"
+            r"audio|version|2d|3d|imax|4dx|dolby|atmos|re-?release|rerelease|cc|oc)\b",
+            " ", residual,
+        )
+        residual = re.sub(r"[\s&+]+", "", residual)
+        if not residual:
+            return True, None, langs, subtitled
+
+    if low in LANG_CODE_TO_NAME:
+        return True, None, [LANG_CODE_TO_NAME[low]], subtitled
+    if META_NOISE_RE.match(cleaned):
+        return True, None, [], subtitled
+
+    m_yr = re.search(r"\b(19[2-9]\d|20[0-3]\d)\b", low)
+    if m_yr:
+        yr_val = int(m_yr.group(1))
+        rest = re.sub(r"\b(19[2-9]\d|20[0-3]\d)\b", " ", low)
+        rest_langs: List[str] = []
+        for kw, canon in LANG_CANONICAL.items():
+            if re.search(rf"\b{re.escape(kw)}\b", rest):
+                if canon not in rest_langs:
+                    rest_langs.append(canon)
+                rest = re.sub(rf"\b{re.escape(kw)}\b", " ", rest)
+        rest = re.sub(
+            r"\b(?:eng(?:lish)?|with|no|sub(?:titles?|titled)?|dub(?:bed)?|orig(?:inal)?|"
+            r"audio|version|2d|3d|imax|4dx|dolby|atmos|re-?release|rerelease|cc|oc)\b",
+            " ", rest,
+        )
+        rest = re.sub(r"[\s&+,/|\-]+", "", rest)
+        if not rest:
+            return True, yr_val, rest_langs, subtitled
+
+    return False, None, [], False
+
+
+def _classify_meta_group(group_text: str) -> Tuple[bool, Optional[int], List[str], bool]:
+    parts = [p.strip() for p in re.split(r"[,/|;•]+|\s+-\s+|\s+–\s+", group_text or "") if p.strip()]
+    if not parts:
+        return False, None, [], False
+    year: Optional[int] = None
+    langs: List[str] = []
+    subtitled = False
+    for part in parts:
+        ok, p_year, p_langs, p_sub = _classify_meta_token(part)
+        if not ok:
+            return False, None, [], False
+        if p_year is not None and year is None:
+            year = p_year
+        for lg in p_langs:
+            if lg not in langs:
+                langs.append(lg)
+        if p_sub:
+            subtitled = True
+    return True, year, langs, subtitled
+
+
+def canonical_movie_key(name: str) -> str:
+    s = (name or "").strip().lower()
+    s = s.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    s = s.replace("&", " and ")
+    s = re.sub(r"[–—\-:.,!?'\"()\[\]/]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse_movie_title(raw_name: str, extra_langs: Optional[Set[str]] = None) -> Dict:
+    raw = re.sub(r"\s+", " ", (raw_name or "").strip())
+    working = raw
+    year: Optional[int] = None
+    languages: List[str] = []
+    subtitled = False
+    stripped_tags: List[str] = []
+
+    def _add_langs(items: List[str]):
+        for lg in items:
+            if lg not in languages:
+                languages.append(lg)
+
+    for _ in range(8):
+        matched_any = False
+        m_grp = TRAILING_GROUP_RE.search(working)
+        if m_grp:
+            prefix = working[: m_grp.start()].strip()
+            prefix = re.sub(r"[\s\-–—:]+$", "", prefix).strip()
+            inner = m_grp.group(2).strip()
+            if prefix:
+                ok, g_year, g_langs, g_sub = _classify_meta_group(inner)
+                if ok:
+                    if g_year is not None and year is None:
+                        year = g_year
+                    _add_langs(g_langs)
+                    subtitled = subtitled or g_sub
+                    stripped_tags.append(m_grp.group(0).strip())
+                    working = prefix
+                    matched_any = True
+                    continue
+        m_cy = TRAILING_COLON_YEAR_RE.match(working)
+        if m_cy:
+            prefix = m_cy.group(1).strip()
+            if prefix:
+                if year is None:
+                    year = int(m_cy.group(2))
+                stripped_tags.append(f": {m_cy.group(2)}")
+                working = prefix
+                matched_any = True
+                continue
+        m_dash = TRAILING_DASH_RE.match(working)
+        if m_dash:
+            prefix = m_dash.group(1).strip()
+            suffix = m_dash.group(2).strip()
+            if prefix:
+                ok, g_year, g_langs, g_sub = _classify_meta_group(suffix)
+                if ok:
+                    if g_year is not None and year is None:
+                        year = g_year
+                    _add_langs(g_langs)
+                    subtitled = subtitled or g_sub
+                    stripped_tags.append(f"- {suffix}")
+                    working = prefix
+                    matched_any = True
+                    continue
+        if not matched_any:
+            break
+
+    original = re.sub(r"\s+", " ", working).strip(" -–—:")
+    if not original:
+        original = raw
+    if extra_langs:
+        for item in sorted(extra_langs):
+            tok = str(item or "").strip().lower()
+            if tok in LANG_CANONICAL:
+                _add_langs([LANG_CANONICAL[tok]])
+            elif tok in LANG_CODE_TO_NAME:
+                _add_langs([LANG_CODE_TO_NAME[tok]])
+    norm_orig = original.lower()
+    if not languages:
+        for kw, canon in LANG_CANONICAL.items():
+            if re.search(rf"\b{re.escape(kw)}\b", norm_orig):
+                _add_langs([canon])
+
+    return {
+        "raw": raw,
+        "originalTitle": original,
+        "canonicalKey": canonical_movie_key(original),
+        "year": year,
+        "languages": languages,
+        "subtitled": subtitled,
+        "strippedTags": list(reversed(stripped_tags)),
+    }
 
 
 def normalize_title(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "").strip().lower())
 
 
-def title_matches_indian(name: str) -> bool:
+def title_matches_indian(name: str, discovered_keys: Optional[Set[str]] = None) -> bool:
+    parsed = parse_movie_title(name)
     norm = normalize_title(name)
-    if any(kw in norm for kw in KEYWORDS):
+    if any(re.search(rf"\b{re.escape(kw)}\b", norm) for kw in KEYWORDS):
         return True
-    # Match exact title hints (avoid false positives like "The Comeback King")
-    stripped = re.sub(r"\s*\([^)]*\)\s*$", "", norm).strip()
-    return norm in INDIAN_TITLE_HINTS or stripped in INDIAN_TITLE_HINTS
+    canon = parsed["canonicalKey"]
+    if not canon:
+        return False
+    if discovered_keys and canon in discovered_keys:
+        return True
+    hint_keys = {canonical_movie_key(h) for h in INDIAN_TITLE_HINTS}
+    return canon in hint_keys
+
+
+class DiscoveredMovieIndex:
+    def __init__(self, static_hints: Optional[Set[str]] = None):
+        self._lock = threading.Lock()
+        self.entries: Dict[str, Dict] = {}
+        self.static_keys: Set[str] = {
+            canonical_movie_key(h) for h in (static_hints or INDIAN_TITLE_HINTS) if canonical_movie_key(h)
+        }
+
+    @staticmethod
+    def _pick_best_display_title(current: str, candidate: str) -> str:
+        if not current:
+            return candidate
+        if not candidate:
+            return current
+        def score(t: str) -> Tuple[int, int, int]:
+            is_mixed = 1 if (t != t.upper() and t != t.lower()) else 0
+            has_punct = 2 if ":" in t else (1 if "-" in t else 0)
+            return (is_mixed, has_punct, len(t))
+        return candidate if score(candidate) > score(current) else current
+
+    def _ensure_entry(self, parsed: Dict) -> Dict:
+        key = parsed["canonicalKey"]
+        if key not in self.entries:
+            self.entries[key] = {
+                "canonicalKey": key,
+                "originalTitle": parsed["originalTitle"],
+                "years": set(),
+                "languages": set(),
+                "rawVariants": set(),
+                "discoveredIn": set(),
+                "matchReasons": set(),
+                "targetedChains": {},
+            }
+        entry = self.entries[key]
+        entry["originalTitle"] = self._pick_best_display_title(
+            entry["originalTitle"], parsed["originalTitle"]
+        )
+        if parsed.get("raw"):
+            entry["rawVariants"].add(parsed["raw"])
+        if parsed.get("year") is not None:
+            entry["years"].add(int(parsed["year"]))
+        for lg in parsed.get("languages") or []:
+            entry["languages"].add(lg)
+        return entry
+
+    def register_discovery(self, raw_name: str, source_label: str,
+                           extra_langs: Optional[Set[str]] = None,
+                           reason: str = "keyword") -> Dict:
+        parsed = parse_movie_title(raw_name, extra_langs=extra_langs)
+        if not parsed["canonicalKey"]:
+            return parsed
+        with self._lock:
+            entry = self._ensure_entry(parsed)
+            entry["discoveredIn"].add(source_label)
+            if reason:
+                entry["matchReasons"].add(reason)
+        return parsed
+
+    def discovered_keys(self) -> Set[str]:
+        with self._lock:
+            return {k for k in self.entries if len(k) >= 3}
+
+    def match_title(self, raw_name: str,
+                    extra_langs: Optional[Set[str]] = None) -> Tuple[bool, str, Dict]:
+        parsed = parse_movie_title(raw_name, extra_langs=extra_langs)
+        norm = normalize_title(raw_name)
+        canon = parsed["canonicalKey"]
+        if any(re.search(rf"\b{re.escape(kw)}\b", norm) for kw in KEYWORDS):
+            return True, "keyword", parsed
+        if canon and len(canon) >= 3:
+            with self._lock:
+                if canon in self.entries:
+                    srcs = ", ".join(sorted(self.entries[canon]["discoveredIn"]))
+                    return True, f"discovered:{srcs}", parsed
+        if canon and canon in self.static_keys:
+            return True, "static_hint", parsed
+        return False, "", parsed
+
+    def record_chain_hit(self, raw_name: str, chain_label: str, chain_code: str,
+                         reason: str, shows: int = 0,
+                         extra_langs: Optional[Set[str]] = None) -> Dict:
+        parsed = parse_movie_title(raw_name, extra_langs=extra_langs)
+        if not parsed["canonicalKey"]:
+            return parsed
+        with self._lock:
+            entry = self._ensure_entry(parsed)
+            if reason:
+                entry["matchReasons"].add(reason)
+            tc = entry["targetedChains"].setdefault(
+                chain_label,
+                {"code": chain_code, "rawTitles": set(), "shows": 0, "reason": reason},
+            )
+            if parsed["raw"]:
+                tc["rawTitles"].add(parsed["raw"])
+            tc["shows"] += int(shows or 0)
+            if reason and not tc["reason"]:
+                tc["reason"] = reason
+        return parsed
+
+    def log_discovery_summary(self, country_key: str) -> None:
+        with self._lock:
+            items = sorted(self.entries.values(), key=lambda e: e["originalTitle"].lower())
+        if not items:
+            log(f"DISCOVERY[{country_key}]: 0 titles discovered from primary chains", "INFO")
+            return
+        log(f"DISCOVERY[{country_key}]: {len(items)} unique original movie(s) resolved:", "STEP")
+        for e in items:
+            yr = "/".join(str(y) for y in sorted(e["years"])) if e["years"] else "n/a"
+            lg = ", ".join(sorted(e["languages"])) if e["languages"] else "n/a"
+            srcs = ", ".join(sorted(e["discoveredIn"])) or "static"
+            variants = " | ".join(sorted(e["rawVariants"]))
+            log(f"  -> '{e['originalTitle']}' [year={yr}, lang={lg}] from [{srcs}] | entries: {variants}", "DATA")
+
+    def log_targeting_report(self, country_key: str) -> None:
+        with self._lock:
+            items = sorted(self.entries.values(), key=lambda e: e["originalTitle"].lower())
+        if not items:
+            return
+        log(f"TARGET REPORT[{country_key}]: cross-chain match summary", "STEP")
+        for e in items:
+            yr = "/".join(str(y) for y in sorted(e["years"])) if e["years"] else "n/a"
+            lg = ", ".join(sorted(e["languages"])) if e["languages"] else "n/a"
+            disc = ", ".join(sorted(e["discoveredIn"])) or "secondary-only"
+            if e["targetedChains"]:
+                hits = ", ".join(
+                    f"{cl} ({meta['code']}: {meta['shows']} show(s))"
+                    for cl, meta in sorted(e["targetedChains"].items())
+                )
+            else:
+                hits = "no secondary chain hits"
+            log(f"  * '{e['originalTitle']}' [{yr} | {lg}] | found: [{disc}] -> targeted hits: {hits}", "OK")
+
+    def to_list(self) -> List[Dict]:
+        with self._lock:
+            items = sorted(self.entries.values(), key=lambda e: e["originalTitle"].lower())
+            out = []
+            for e in items:
+                years_sorted = sorted(e["years"])
+                out.append({
+                    "canonicalKey": e["canonicalKey"],
+                    "originalTitle": e["originalTitle"],
+                    "year": years_sorted[0] if years_sorted else None,
+                    "years": years_sorted,
+                    "languages": sorted(e["languages"]),
+                    "rawVariants": sorted(e["rawVariants"]),
+                    "discoveredIn": sorted(e["discoveredIn"]),
+                    "matchReasons": sorted(e["matchReasons"]),
+                    "targetedChains": {
+                        cl: {
+                            "code": meta["code"],
+                            "rawTitles": sorted(meta["rawTitles"]),
+                            "shows": meta["shows"],
+                            "reason": meta["reason"],
+                        }
+                        for cl, meta in sorted(e["targetedChains"].items())
+                    },
+                })
+            return out
 
 
 # ------------------------------------------------------------------
@@ -283,7 +702,6 @@ USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) "
     "Gecko/20100101 Firefox/133.0",
 ]
-
 ACCEPT_LANGUAGES = ["en-AU,en;q=0.9", "en-US,en;q=0.9", "en-GB,en;q=0.9"]
 
 
@@ -294,12 +712,10 @@ def build_cors_headers(host: str) -> Dict[str, str]:
         platform = "macOS"
     elif "Linux" in ua:
         platform = "Linux"
-
     sec_ch_ua = '"Chromium";v="133", "Google Chrome";v="133", "Not-A.Brand";v="24"'
     m = re.search(r"Firefox/(\d+)", ua)
     if m:
         sec_ch_ua = f'"Firefox";v="{m.group(1)}", "Gecko";v="{m.group(1)}"'
-
     return {
         "Accept": "application/json, text/plain, */*",
         "Accept-Encoding": "gzip, deflate",
@@ -319,7 +735,7 @@ def build_cors_headers(host: str) -> Dict[str, str]:
 
 
 # ------------------------------------------------------------------
-# 4. Country-aware proxy rotation with banning & self-IP fallback
+# 4. Proxy rotation
 # ------------------------------------------------------------------
 class ProxyPool:
     def __init__(self, proxies: List[str], ban_seconds: int = 300):
@@ -372,71 +788,75 @@ def safe_json(resp, label: str):
         ctype = resp.headers.get("Content-Type", "unknown")
         cenc = resp.headers.get("Content-Encoding", "none")
         preview = (resp.text or "")[:600].replace("\n", " ")
-        log(
-            f"{label}: non-JSON response (status={resp.status_code}, ct={ctype}, ce={cenc})",
-            "ERR",
-        )
+        log(f"{label}: non-JSON response (status={resp.status_code}, ct={ctype}, ce={cenc})", "ERR")
         log(f"body[:600]={preview!r}", "ERR")
         raise e
 
 
 # ==================================================================
-#  HOYTS (AU + NZ) — NOW WITH REAL PER-AREA TICKET PRICING!
+#  HOYTS (AU + NZ)
 # ==================================================================
 def hoyts_request(url: str, country_key: str, pool: ProxyPool) -> Dict:
     host = COUNTRIES[country_key]["hoyts_host"]
     last_exc: Optional[Exception] = None
-
     for attempt in range(RETRY_ATTEMPTS):
         proxy = pool.next_proxy()
         proxy_url = proxy["http"] if proxy else None
         via = proxy_url or "self-IP"
         try:
-            r = requests.get(
-                url,
-                headers=build_cors_headers(host),
-                proxies=proxy,
-                timeout=TIMEOUT_HOYTS,
-            )
+            r = requests.get(url, headers=build_cors_headers(host),
+                             proxies=proxy, timeout=TIMEOUT_HOYTS)
             r.raise_for_status()
             return safe_json(r, f"HOYTS[{country_key}]")
         except Exception as e:
             last_exc = e
             status_code = getattr(getattr(e, "response", None), "status_code", None)
-            # 410 = session sold out (don't retry uselessly)
             if status_code == 410:
                 raise
-            log(
-                f"HOYTS[{country_key}] attempt {attempt + 1}/{RETRY_ATTEMPTS} "
-                f"via {via} failed: {e}",
-                "WARN",
-            )
+            log(f"HOYTS[{country_key}] attempt {attempt + 1}/{RETRY_ATTEMPTS} via {via} failed: {e}", "WARN")
             if proxy_url:
                 pool.mark_bad(proxy_url, f"HOYTS[{country_key}]")
             if attempt < RETRY_ATTEMPTS - 1:
                 time.sleep(2.0 * (2 ** attempt))
-
     raise RuntimeError(f"HOYTS[{country_key}] GET failed {url}: {last_exc}")
 
 
-def is_hoyts_target_movie(movie: Dict) -> bool:
-    name = (movie.get("name") or "").strip().lower()
-    if any(kw in name for kw in KEYWORDS):
-        return True
-    return title_matches_indian(name)
+def hoyts_movie_extra_langs(movie: Dict) -> Set[str]:
+    extras: Set[str] = set()
+    for field in ("language", "spokenLanguage", "originalLanguage"):
+        val = movie.get(field)
+        if isinstance(val, str) and val.strip():
+            extras.add(val.strip().lower())
+    for field in ("genres", "tags", "attributes"):
+        vals = movie.get(field)
+        if isinstance(vals, list):
+            for v in vals:
+                if isinstance(v, str) and v.strip():
+                    extras.add(v.strip().lower())
+                elif isinstance(v, dict):
+                    nm = (v.get("name") or v.get("code") or "").strip().lower()
+                    if nm:
+                        extras.add(nm)
+    return extras
 
 
-def hoyts_parse_seat_map_and_prices(
-    seat_map: Dict, ticket_data: Optional[Dict]
-) -> Tuple[int, int, float, bool]:
-    """
-    Calculate exact total seats, sold seats, and gross revenue using real per-area
-    Adult ticket prices from /ticketing-{au|nz}-live/api/v1/ticket/{cinemaId}/{sessionId}/.
-    Falls back to ATP only if the ticket-types endpoint omits prices.
-    """
+def is_hoyts_target_movie(movie: Dict, discovered_keys: Optional[Set[str]] = None) -> Tuple[bool, str, Set[str]]:
+    name = (movie.get("name") or "").strip()
+    extras = hoyts_movie_extra_langs(movie)
+    if any(re.search(rf"\b{re.escape(kw)}\b", name.lower()) for kw in KEYWORDS):
+        return True, "keyword", extras
+    if any(kw in extras for kw in KEYWORDS):
+        return True, "language_meta", extras
+    if any(code in extras for code in INDIAN_LANG_CODES):
+        return True, "language_code_meta", extras
+    if title_matches_indian(name, discovered_keys=discovered_keys):
+        return True, "static_hint", extras
+    return False, "", extras
+
+
+def hoyts_parse_seat_map_and_prices(seat_map: Dict, ticket_data: Optional[Dict]) -> Tuple[int, int, float, bool]:
     area_prices: Dict[int, float] = {}
     fallback_price = 0.0
-
     if ticket_data and isinstance(ticket_data.get("ticketTypes"), list):
         candidates = []
         for tt in ticket_data["ticketTypes"]:
@@ -449,14 +869,12 @@ def hoyts_parse_seat_map_and_prices(
                 continue
             tname = (tt.get("name") or "").strip().lower()
             area_id = tt.get("areaId")
-            # Prefer standard Adult over loyalty/child/cheap promos
             if "adult" in tname:
                 candidates.append((0, area_id, unit_price))
             elif "standard" in tname or "stnd" in tname or "general" in tname:
                 candidates.append((1, area_id, unit_price))
             elif "cheap" not in tname and "child" not in tname and "senior" not in tname and "student" not in tname:
                 candidates.append((2, area_id, unit_price))
-
         candidates.sort(key=lambda x: (x[0], x[2]))
         for _, area_id, unit_price in candidates:
             if area_id is not None and area_id not in area_prices:
@@ -466,7 +884,6 @@ def hoyts_parse_seat_map_and_prices(
 
     used_live_price = fallback_price > 0 or bool(area_prices)
     base_price = fallback_price if fallback_price > 0 else ATP
-
     total = sold = 0
     gross = 0.0
     for row in seat_map.get("rows", []):
@@ -479,16 +896,15 @@ def hoyts_parse_seat_map_and_prices(
                 aid = seat.get("areaId")
                 price = area_prices.get(int(aid), base_price) if aid is not None else base_price
                 gross += price
-
     return total, sold, round(gross, 2), used_live_price
 
 
-def run_hoyts(country_key: str) -> Tuple[List[List], Dict]:
+def run_hoyts(country_key: str, registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     cfg = COUNTRIES[country_key]
     pool = make_hoyts_pool(country_key)
     status = {
         "chain": f"Hoyts {country_key}",
-        "code": "H",
+        "code": chain_display("H"),
         "country": country_key,
         "ok": False,
         "moviesMatched": 0,
@@ -496,13 +912,26 @@ def run_hoyts(country_key: str) -> Tuple[List[List], Dict]:
         "pricing": f"Real per-area ticket price (fallback ATP {ATP:.2f})",
         "note": "",
     }
-
     log(f"HOYTS[{country_key}]: fetching movies", "STEP")
     movies = hoyts_request(f"{cfg['hoyts_cinema']}/movies", country_key, pool)
-    filtered = [m for m in movies if m.get("vistaId") and is_hoyts_target_movie(m)]
+    disc_keys = registry.discovered_keys() if registry else None
+    filtered: List[Dict] = []
+    for m in movies:
+        if not m.get("vistaId"):
+            continue
+        matched_ok, reason, extras = is_hoyts_target_movie(m, discovered_keys=disc_keys)
+        if not matched_ok:
+            continue
+        filtered.append(m)
+        raw_name = (m.get("name") or "").strip()
+        if registry:
+            parsed = registry.register_discovery(raw_name, f"Hoyts {country_key}", extra_langs=extras, reason=reason)
+        else:
+            parsed = parse_movie_title(raw_name, extra_langs=extras)
+        log(f"  [HOYTS {country_key}] '{raw_name}' -> original='{parsed['originalTitle']}' "
+            f"year={parsed['year'] or 'n/a'} lang={','.join(parsed['languages']) or 'n/a'} via={reason}", "DATA")
     status["moviesMatched"] = len(filtered)
     log(f"HOYTS[{country_key}]: {len(filtered)}/{len(movies)} Indian/special matches", "OK")
-
     if not filtered:
         status["ok"] = True
         status["note"] = "No matching Indian movies scheduled."
@@ -511,16 +940,11 @@ def run_hoyts(country_key: str) -> Tuple[List[List], Dict]:
     by_id = {m["vistaId"]: m for m in filtered}
     raw_sessions = hoyts_request(f"{cfg['hoyts_cinema']}/sessions", country_key, pool)
     if isinstance(raw_sessions, dict):
-        sessions = next(
-            (raw_sessions[k] for k in ("sessions", "items", "data") if isinstance(raw_sessions.get(k), list)),
-            [],
-        )
+        sessions = next((raw_sessions[k] for k in ("sessions", "items", "data") if isinstance(raw_sessions.get(k), list)), [])
     else:
         sessions = raw_sessions if isinstance(raw_sessions, list) else []
-
     matched = [s for s in sessions if s.get("movieId") in by_id]
     log(f"HOYTS[{country_key}]: {len(matched)}/{len(sessions)} sessions matched", "OK")
-
     if not matched:
         status["ok"] = True
         status["note"] = "Movies listed but no active sessions."
@@ -541,7 +965,6 @@ def run_hoyts(country_key: str) -> Tuple[List[List], Dict]:
             try:
                 ticket_data = hoyts_request(ticket_url, country_key, pool)
             except Exception as te:
-                # 410 = sold out session; safely fall back to ATP
                 if "410" not in str(te):
                     log(f"HOYTS[{country_key}] ticket prices {sid} fallback to ATP: {te}", "WARN")
             total, sold, gross, used_live = hoyts_parse_seat_map_and_prices(sm, ticket_data)
@@ -555,7 +978,7 @@ def run_hoyts(country_key: str) -> Tuple[List[List], Dict]:
                 gross,
                 total,
                 sold,
-                "H",
+                chain_display("H"),
             ]
         except Exception as e:
             log(f"HOYTS[{country_key}] seat map {sid} failed: {e}", "WARN")
@@ -572,89 +995,58 @@ def run_hoyts(country_key: str) -> Tuple[List[List], Dict]:
 
     status["ok"] = True
     status["shows"] = len(results)
-    status["note"] = (
-        f"Live seat maps + real per-area ticket prices ({live_price_hits}/{len(results)} priced live)."
-    )
+    status["note"] = f"Live seat maps + real per-area ticket prices ({live_price_hits}/{len(results)} priced live)."
     log(f"HOYTS[{country_key}]: {len(results)} shows OK ({live_price_hits} live-priced)", "OK")
     return results, status
 
 
 # ==================================================================
-#  EVENT CINEMAS (AU + NZ) — Exact working method from event-new-working.py
-#  (cloudscraper-enhanced stealth -> base cloudscraper + brotli check,
-#   consistent headers per request, proxy rotation w/ 300s ban & self-IP fallback)
+#  EVENT CINEMAS (AU + NZ)
 # ==================================================================
 def create_event_session() -> cloudscraper.CloudScraper:
-    """
-    Build a Cloudscraper session using the user's proven event-new-working.py setup.
-
-    Tries cloudscraper-enhanced's stealth kwargs first. If the installed package
-    is base cloudscraper (no stealth support), falls back cleanly with brotli check.
-    """
     try:
         return cloudscraper.create_scraper(
             browser={"browser": "chrome", "platform": "windows", "mobile": False},
             enable_stealth=True,
             stealth_options={
-                "min_delay": 1.0,
-                "max_delay": 4.0,
-                "human_like_delays": True,
-                "randomize_headers": True,
-                "browser_quirks": True,
+                "min_delay": 1.0, "max_delay": 4.0,
+                "human_like_delays": True, "randomize_headers": True, "browser_quirks": True,
             },
             allow_brotli=True,
         )
     except TypeError as e:
-        log(
-            f"cloudscraper-enhanced kwargs rejected ({e}); falling back to base cloudscraper",
-            "WARN",
-        )
-        scraper = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "windows"},
-        )
+        log(f"cloudscraper-enhanced kwargs rejected ({e}); falling back to base cloudscraper", "WARN")
+        scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows"})
         try:
             import brotli  # noqa: F401
             log("brotli decoder available for fallback session", "INFO")
         except ImportError:
-            log(
-                "brotli package missing - br responses will fail. Install with: pip install brotli",
-                "WARN",
-            )
+            log("brotli package missing - br responses will fail. Install with: pip install brotli", "WARN")
         return scraper
 
 
 def event_request(url: str, session, country_key: str, pool: ProxyPool, label: str):
     host = COUNTRIES[country_key]["event_host"]
     headers = build_cors_headers(host)
-
     last_exc: Optional[Exception] = None
     for attempt in range(RETRY_ATTEMPTS):
         proxy = pool.next_proxy()
         proxy_url = proxy["http"] if proxy else None
         via = proxy_url or "self-IP"
         try:
-            resp = session.request(
-                "GET",
-                url,
-                headers=headers,
-                proxies=proxy,
-                timeout=TIMEOUT_EVENT,
-            )
+            resp = session.request("GET", url, headers=headers,
+                                   proxies=proxy, timeout=TIMEOUT_EVENT)
             resp.raise_for_status()
             return safe_json(resp, label)
         except Exception as e:
             last_exc = e
             status_code = getattr(getattr(e, "response", None), "status_code", None)
-            log(
-                f"EVENT[{country_key}] attempt {attempt + 1}/{RETRY_ATTEMPTS} "
-                f"via {via} failed (status={status_code}) for {url}: {e}",
-                "WARN",
-            )
+            log(f"EVENT[{country_key}] attempt {attempt + 1}/{RETRY_ATTEMPTS} via {via} failed "
+                f"(status={status_code}) for {url}: {e}", "WARN")
             if proxy_url:
                 pool.mark_bad(proxy_url, f"EVENT[{country_key}]")
             if attempt < RETRY_ATTEMPTS - 1:
                 time.sleep(RETRY_BACKOFF * (2 ** attempt))
-
     raise RuntimeError(f"EVENT[{country_key}] Max retries exceeded for {url}: {last_exc}")
 
 
@@ -672,13 +1064,20 @@ def event_movie_langs(movie: Dict) -> Set[str]:
     return langs
 
 
-def is_event_indian(movie: Dict) -> bool:
+def is_event_indian(movie: Dict, discovered_keys: Optional[Set[str]] = None) -> Tuple[bool, str, Set[str]]:
     langs = event_movie_langs(movie)
     if CINE_INDIA_ATTR in langs:
-        return True
+        return True, "cine_india_attr", langs
     if any(kw in langs for kw in KEYWORDS):
-        return True
-    return title_matches_indian(movie.get("Name") or "")
+        return True, "language_meta", langs
+    if any(code in langs for code in INDIAN_LANG_CODES):
+        return True, "language_code_meta", langs
+    name = (movie.get("Name") or "").strip()
+    if any(re.search(rf"\b{re.escape(kw)}\b", name.lower()) for kw in KEYWORDS):
+        return True, "keyword", langs
+    if title_matches_indian(name, discovered_keys=discovered_keys):
+        return True, "discovered_or_hint", langs
+    return False, "", langs
 
 
 def parse_event_seat_map(seat_data: Dict) -> Tuple[int, int, float]:
@@ -692,7 +1091,6 @@ def parse_event_seat_map(seat_data: Dict) -> Tuple[int, int, float]:
             total += 1
             if st == "Booked":
                 sold += 1
-
     adult_price = 0.0
     for t in (seat_data.get("Data") or {}).get("Tickets") or []:
         if (t.get("Name") or "").strip().lower() == "adult":
@@ -720,13 +1118,13 @@ def event_date_window(movie: Dict, country_key: str, days: int = EVENT_DAY_WINDO
     return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
 
 
-def run_event(country_key: str) -> Tuple[List[List], Dict]:
+def run_event(country_key: str, registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     cfg = COUNTRIES[country_key]
     base = cfg["event_base"]
     pool = make_event_pool(country_key)
     status = {
         "chain": f"Event {country_key}",
-        "code": "E",
+        "code": chain_display("E"),
         "country": country_key,
         "ok": False,
         "moviesMatched": 0,
@@ -734,21 +1132,30 @@ def run_event(country_key: str) -> Tuple[List[List], Dict]:
         "pricing": "Real Adult price (Data.Tickets) via cloudscraper",
         "note": "",
     }
-
-    log(f"EVENT[{country_key}]: fetching movies (event-new-working.py cloudscraper mode)", "STEP")
+    log(f"EVENT[{country_key}]: fetching movies", "STEP")
     main_session = create_event_session()
-
     merged: Dict[int, Dict] = {}
     for path in ("Movies/GetNowShowing", "Movies/GetComingSoon"):
         d = event_request(f"{base}/{path}", main_session, country_key, pool, path)
         for m in (d.get("Data") or {}).get("Movies") or []:
             if m.get("Id") is not None:
                 merged[m["Id"]] = m
-
-    indian = [m for m in merged.values() if is_event_indian(m)]
+    disc_keys = registry.discovered_keys() if registry else None
+    indian: List[Dict] = []
+    for m in merged.values():
+        matched_ok, reason, extras = is_event_indian(m, discovered_keys=disc_keys)
+        if not matched_ok:
+            continue
+        indian.append(m)
+        raw_name = (m.get("Name") or "").strip()
+        if registry:
+            parsed = registry.register_discovery(raw_name, f"Event {country_key}", extra_langs=extras, reason=reason)
+        else:
+            parsed = parse_movie_title(raw_name, extra_langs=extras)
+        log(f"  [EVENT {country_key}] '{raw_name}' -> original='{parsed['originalTitle']}' "
+            f"year={parsed['year'] or 'n/a'} lang={','.join(parsed['languages']) or 'n/a'} via={reason}", "DATA")
     status["moviesMatched"] = len(indian)
     log(f"EVENT[{country_key}]: {len(indian)}/{len(merged)} Indian-language matches", "OK")
-
     if not indian:
         status["ok"] = True
         status["note"] = "No Indian-language movies currently listed."
@@ -761,27 +1168,22 @@ def run_event(country_key: str) -> Tuple[List[List], Dict]:
         if not cinema_ids:
             continue
         movie_name = (movie.get("Name") or "").strip()
+        movie_canon = canonical_movie_key(parse_movie_title(movie_name)["originalTitle"])
         dates = event_date_window(movie, country_key)
-        # ALWAYS use repeated query params (?cinemaIds=15&cinemaIds=16), matching event-new-working.py.
-        # Comma-separated cinemaIds triggers HTTP 500 on Event's backend.
         chunks = (
             [cinema_ids[i : i + EVENT_CINEMA_CHUNK] for i in range(0, len(cinema_ids), EVENT_CINEMA_CHUNK)]
-            if EVENT_CINEMA_CHUNK > 0
-            else [cinema_ids]
+            if EVENT_CINEMA_CHUNK > 0 else [cinema_ids]
         )
         for chunk in chunks:
             params = "&".join(f"cinemaIds={c}" for c in chunk)
             for d in dates:
                 try:
-                    res = event_request(
-                        f"{base}/Cinemas/GetSessions?{params}&date={d}",
-                        main_session,
-                        country_key,
-                        pool,
-                        f"GetSessions({d})",
-                    )
+                    res = event_request(f"{base}/Cinemas/GetSessions?{params}&date={d}",
+                                        main_session, country_key, pool, f"GetSessions({d})")
                     for m_item in (res.get("Data") or {}).get("Movies") or []:
-                        if (m_item.get("Name") or "").strip() != movie_name:
+                        item_name = (m_item.get("Name") or "").strip()
+                        item_canon = canonical_movie_key(parse_movie_title(item_name)["originalTitle"])
+                        if item_name != movie_name and (not movie_canon or item_canon != movie_canon):
                             continue
                         for cinema in m_item.get("CinemaModels") or []:
                             for s in cinema.get("Sessions") or []:
@@ -818,13 +1220,8 @@ def run_event(country_key: str) -> Tuple[List[List], Dict]:
         nonlocal full_seat_hits, avail_only_hits
         sid = sinfo["sessionId"]
         try:
-            sd = event_request(
-                f"{base}/api/ticketing/session?sessionId={sid}",
-                get_sess(),
-                country_key,
-                pool,
-                f"seat_map({sid})",
-            )
+            sd = event_request(f"{base}/api/ticketing/session?sessionId={sid}",
+                               get_sess(), country_key, pool, f"seat_map({sid})")
             total, sold, price = parse_event_seat_map(sd)
             with lock:
                 full_seat_hits += 1
@@ -835,11 +1232,9 @@ def run_event(country_key: str) -> Tuple[List[List], Dict]:
                 round(sold * price, 2),
                 total,
                 sold,
-                "E",
+                chain_display("E"),
             ]
         except Exception as e:
-            # Non-destructive fallback: preserve showtime & live SeatsAvailable from GetSessions
-            # if a specific session fails all cloudscraper retries.
             avail = sinfo.get("seatsAvailable")
             if isinstance(avail, int) and avail >= 0:
                 with lock:
@@ -851,7 +1246,7 @@ def run_event(country_key: str) -> Tuple[List[List], Dict]:
                     0.0,
                     avail,
                     0,
-                    "E",
+                    chain_display("E"),
                 ]
             log(f"EVENT[{country_key}] seat map {sid} failed: {e}", "WARN")
             return None
@@ -868,26 +1263,18 @@ def run_event(country_key: str) -> Tuple[List[List], Dict]:
     status["ok"] = len(results) > 0
     status["shows"] = len(results)
     if full_seat_hits > 0:
-        status["note"] = (
-            f"Full seat maps + real Adult prices ({full_seat_hits} full, {avail_only_hits} avail-only)."
-        )
+        status["note"] = f"Full seat maps + real Adult prices ({full_seat_hits} full, {avail_only_hits} avail-only)."
     elif avail_only_hits > 0:
         status["pricing"] = "Pending Turnstile bypass (EVENT_PROXIES)"
-        status["note"] = (
-            f"Shows + live SeatsAvailable saved ({avail_only_hits}); /api/ticketing/session hit Cloudflare Turnstile."
-        )
+        status["note"] = f"Shows + live SeatsAvailable saved ({avail_only_hits}); /api/ticketing/session hit Cloudflare Turnstile."
     else:
         status["note"] = "Failed to fetch seat maps or available counts."
-    log(
-        f"EVENT[{country_key}]: {len(results)}/{len(tasks)} shows OK "
-        f"(full={full_seat_hits}, avail_only={avail_only_hits})",
-        "OK",
-    )
+    log(f"EVENT[{country_key}]: {len(results)}/{len(tasks)} shows OK (full={full_seat_hits}, avail_only={avail_only_hits})", "OK")
     return results, status
 
 
 # ==================================================================
-#  INDY SYSTEMS GRAPHQL (Showbiz AU "S" + Dendy AU "D")
+#  INDY SYSTEMS GRAPHQL
 # ==================================================================
 INDY_QUERY = """
 query($date: String, $siteIds: [ID]) {
@@ -918,13 +1305,21 @@ query($date: String, $siteIds: [ID]) {
 """
 
 
-def is_indy_indian(movie: Dict) -> bool:
-    name = (movie.get("name") or "").strip().lower()
+def match_indy_movie(movie: Dict, registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[bool, str, Set[str]]:
+    name = (movie.get("name") or "").strip()
     lang = (movie.get("originalLanguage") or "").strip().lower()
     origin = (movie.get("countryOfOrigin") or "").strip().upper()
-    if origin == "IN" or lang in INDIAN_LANG_CODES:
-        return True
-    return title_matches_indian(name)
+    extras: Set[str] = {lang} if lang else set()
+    if origin == "IN":
+        return True, "origin_in", extras
+    if lang in INDIAN_LANG_CODES:
+        return True, f"lang_meta:{lang}", extras
+    if registry is not None:
+        ok, reason, _ = registry.match_title(name, extra_langs=extras)
+        return ok, reason, extras
+    if title_matches_indian(name):
+        return True, "keyword_or_hint", extras
+    return False, "", extras
 
 
 def parse_indy_price(price_card: Optional[Dict]) -> float:
@@ -942,7 +1337,7 @@ def parse_indy_price(price_card: Optional[Dict]) -> float:
     return ATP
 
 
-def run_indy_chain(code: str) -> Tuple[List[List], Dict]:
+def run_indy_chain(code: str, registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     cfg = INDY_CHAINS[code]
     label = cfg["label"]
     country_key = cfg["country"]
@@ -950,10 +1345,9 @@ def run_indy_chain(code: str) -> Tuple[List[List], Dict]:
     origin = url.rsplit("/graphql", 1)[0]
     tz = get_tz(country_key)
     today = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
-
     status = {
         "chain": f"{label} {country_key}",
-        "code": code,
+        "code": chain_display(code),
         "country": country_key,
         "ok": False,
         "moviesMatched": 0,
@@ -961,44 +1355,39 @@ def run_indy_chain(code: str) -> Tuple[List[List], Dict]:
         "pricing": "Real priceCard Adult/General price",
         "note": "",
     }
-
     if os.environ.get(cfg["env_flag"], "1").strip() == "0":
         status["note"] = f"Disabled via {cfg['env_flag']}=0"
         return [], status
-
     log(f"{label}[{country_key}]: querying {len(cfg['sites'])} sites x {INDY_DAY_WINDOW} days", "STEP")
     results: List[List] = []
     seen_movies: Set[str] = set()
+    hit_counts: Dict[Tuple[str, str], Tuple[int, Set[str]]] = {}
     dates = [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(INDY_DAY_WINDOW)]
 
     for circuit_id, site_id, site_name in cfg["sites"]:
         headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Origin": origin,
-            "Referer": f"{origin}/",
+            "Content-Type": "application/json", "Accept": "application/json",
+            "Origin": origin, "Referer": f"{origin}/",
             "User-Agent": random.choice(USER_AGENTS),
-            "site-id": site_id,
-            "circuit-id": circuit_id,
-            "client-type": "consumer",
+            "site-id": site_id, "circuit-id": circuit_id, "client-type": "consumer",
         }
         for d in dates:
             try:
-                resp = requests.post(
-                    url,
-                    json={"query": INDY_QUERY, "variables": {"date": d, "siteIds": [site_id]}},
-                    headers=headers,
-                    timeout=TIMEOUT_HOYTS,
-                )
+                resp = requests.post(url,
+                                     json={"query": INDY_QUERY, "variables": {"date": d, "siteIds": [site_id]}},
+                                     headers=headers, timeout=TIMEOUT_HOYTS)
                 resp.raise_for_status()
                 payload = resp.json()
                 rows = ((payload.get("data") or {}).get("showingsForDate") or {}).get("data") or []
                 for row in rows:
                     mv = row.get("movie") or {}
-                    if not is_indy_indian(mv):
+                    ok, reason, extras = match_indy_movie(mv, registry=registry)
+                    if not ok:
                         continue
                     mname = (mv.get("name") or "").strip()
                     seen_movies.add(mname)
+                    prev_cnt, prev_extras = hit_counts.get((mname, reason), (0, set()))
+                    hit_counts[(mname, reason)] = (prev_cnt + 1, prev_extras | extras)
                     sold = int(row.get("ticketsSold") or 0)
                     rem = int(row.get("seatsRemaining") or 0)
                     total = sold + rem
@@ -1013,52 +1402,39 @@ def run_indy_chain(code: str) -> Tuple[List[List], Dict]:
                     except Exception:
                         local_time = raw_time.replace("Z", "")[:19]
                     results.append([
-                        mname,
-                        int(row["id"]),
-                        local_time,
-                        round(sold * price, 2),
-                        total,
-                        sold,
-                        code,
+                        mname, int(row["id"]), local_time,
+                        round(sold * price, 2), total, sold,
+                        chain_display(code),
                     ])
             except Exception as e:
                 log(f"{label}[{country_key}] {site_name} @ {d} failed: {e}", "WARN")
 
+    for (mname, reason), (cnt, extras) in sorted(hit_counts.items()):
+        if registry:
+            parsed = registry.record_chain_hit(mname, f"{label} {country_key}",
+                                               chain_display(code), reason, shows=cnt, extra_langs=extras)
+        else:
+            parsed = parse_movie_title(mname, extra_langs=extras)
+        log(f"  [TARGET {label} {country_key}] '{mname}' -> original='{parsed['originalTitle']}' shows={cnt} via={reason}", "DATA")
+
     status["ok"] = True
     status["moviesMatched"] = len(seen_movies)
     status["shows"] = len(results)
-    status["note"] = (
-        "Single GraphQL call per site/date returns ticketsSold, seatsRemaining & real ticket price."
-        if results
-        else "GraphQL endpoint healthy; 0 Indian-language screenings in current window."
-    )
+    status["note"] = ("Single GraphQL call per site/date returns ticketsSold, seatsRemaining & real ticket price."
+                      if results else "GraphQL endpoint healthy; 0 Indian-language screenings in current window.")
     log(f"{label}[{country_key}]: {len(results)} shows across {len(seen_movies)} Indian titles", "OK")
     return results, status
 
 
 # ==================================================================
-#  LIMELIGHT CINEMAS AU ("L") — NEW 6/6 FULL LIVE ADAPTER!
-#  Uses zero-Cloudflare Vista Browsing HTML + book.limelightcinemas.com.au
-#  Inertia JSON + /api/seat-plan + /api/ticket-types
+#  LIMELIGHT CINEMAS AU
 # ==================================================================
-def limelight_parse_seat_plan_and_prices(
-    seat_plan: Dict, ticket_data: Optional[Dict]
-) -> Tuple[int, int, float]:
-    """
-    Accurate Vista seat-status enum verified from Limelight's booking bundle:
-      0 = Empty (available), 1 = Sold, 3 = Wheelchair/Special (available),
-      6 = Placeholder, 7 = Companion (available). House/held (e.g., 2) excluded.
-    """
+def limelight_parse_seat_plan_and_prices(seat_plan: Dict, ticket_data: Optional[Dict]) -> Tuple[int, int, float]:
     area_prices: Dict[str, float] = {}
     fallback_price = 0.0
-
     for t in (ticket_data or {}).get("Tickets") or []:
-        if (
-            t.get("IsAvailableForLoyaltyMembersOnly")
-            or t.get("IsPackageTicket")
-            or t.get("IsComplimentaryTicket")
-            or t.get("IsChildOnlyTicket")
-        ):
+        if (t.get("IsAvailableForLoyaltyMembersOnly") or t.get("IsPackageTicket")
+                or t.get("IsComplimentaryTicket") or t.get("IsChildOnlyTicket")):
             continue
         desc = (t.get("Description") or "").strip().lower()
         price = float(t.get("PriceInCents") or 0) / 100.0
@@ -1070,7 +1446,6 @@ def limelight_parse_seat_plan_and_prices(
                 area_prices[ac] = price
             if fallback_price <= 0 or price < fallback_price:
                 fallback_price = price
-
     base_price = fallback_price if fallback_price > 0 else ATP
     total = sold = 0
     gross = 0.0
@@ -1088,10 +1463,10 @@ def limelight_parse_seat_plan_and_prices(
     return total, sold, round(gross, 2)
 
 
-def run_limelight() -> Tuple[List[List], Dict]:
+def run_limelight(registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     status = {
         "chain": "Limelight Cinemas AU",
-        "code": "L",
+        "code": chain_display("L"),
         "country": "AU",
         "ok": False,
         "moviesMatched": 0,
@@ -1118,9 +1493,9 @@ def run_limelight() -> Tuple[List[List], Dict]:
         except Exception as e:
             log(f"LIMELIGHT[AU] {page} failed: {e}", "WARN")
 
-    # Quick title probe on each movie's first session via Inertia JSON to avoid false positives
-    matched_sessions: List[Tuple[str, str, str, str]] = []  # (title, cinema_code, session_id, starts_at)
+    matched_sessions: List[Tuple[str, str, str, str]] = []
     matched_titles: Set[str] = set()
+    hit_reasons: Dict[str, str] = {}
 
     for mid in sorted(movie_ids):
         try:
@@ -1137,9 +1512,15 @@ def run_limelight() -> Tuple[List[List], Dict]:
                 continue
             dp = json.loads(htmllib.unescape(m_dp.group(1)))
             film_title = ((dp.get("props") or {}).get("session") or {}).get("film", {}).get("title") or ""
-            if not title_matches_indian(film_title):
+            if registry is not None:
+                ok, reason, _ = registry.match_title(film_title)
+            else:
+                ok = title_matches_indian(film_title)
+                reason = "keyword_or_hint" if ok else ""
+            if not ok:
                 continue
             matched_titles.add(film_title)
+            hit_reasons[film_title] = reason
             for cc, sid in sids:
                 matched_sessions.append((film_title, cc, sid, ""))
         except Exception as e:
@@ -1157,7 +1538,6 @@ def run_limelight() -> Tuple[List[List], Dict]:
     def task(item):
         title, cc, sid, _ = item
         try:
-            # 1. Exact local start time from Inertia props (trailing Z is wall-clock time on Limelight)
             br = requests.get(f"{book_base}/session/{sid}?cinemaId={cc}", headers=hdrs, timeout=TIMEOUT_HOYTS)
             m_dp = re.search(r'data-page="([^"]+)"', br.text)
             starts_at = ""
@@ -1165,24 +1545,14 @@ def run_limelight() -> Tuple[List[List], Dict]:
                 dp = json.loads(htmllib.unescape(m_dp.group(1)))
                 raw_st = ((dp.get("props") or {}).get("session") or {}).get("starts_at") or ""
                 starts_at = raw_st.replace("Z", "").split(".")[0]
-            # 2. Exact seat plan
             sp = requests.get(f"{book_base}/api/seat-plan/{cc}/{sid}", headers=hdrs, timeout=TIMEOUT_HOYTS).json()
-            # 3. Exact per-area Adult ticket prices
             td = None
             try:
                 td = requests.get(f"{book_base}/api/ticket-types/{cc}/{sid}", headers=hdrs, timeout=TIMEOUT_HOYTS).json()
             except Exception:
                 pass
             total, sold, gross = limelight_parse_seat_plan_and_prices(sp, td)
-            return [
-                title,
-                int(sid),
-                starts_at,
-                gross,
-                total,
-                sold,
-                "L",
-            ]
+            return [title, int(sid), starts_at, gross, total, sold, chain_display("L")]
         except Exception as e:
             log(f"LIMELIGHT[AU] session {cc}/{sid} failed: {e}", "WARN")
             return None
@@ -1194,27 +1564,31 @@ def run_limelight() -> Tuple[List[List], Dict]:
             if rec:
                 results.append(rec)
 
+    by_title_cnt: Dict[str, int] = defaultdict(int)
+    for rec in results:
+        by_title_cnt[str(rec[0])] += 1
+    for tname, reason in sorted(hit_reasons.items()):
+        cnt = by_title_cnt.get(tname, 0)
+        if registry:
+            parsed = registry.record_chain_hit(tname, "Limelight Cinemas AU",
+                                               chain_display("L"), reason, shows=cnt)
+        else:
+            parsed = parse_movie_title(tname)
+        log(f"  [TARGET Limelight AU] '{tname}' -> original='{parsed['originalTitle']}' shows={cnt} via={reason}", "DATA")
+
     status["ok"] = True
     status["shows"] = len(results)
-    status["note"] = "Zero-Cloudflare Vista HTML + Inertia + /api/seat-plan + /api/ticket-types (accurate sold enum)."
+    status["note"] = "Zero-Cloudflare Vista HTML + Inertia + /api/seat-plan + /api/ticket-types."
     log(f"LIMELIGHT[AU]: {len(results)} shows OK across {len(matched_titles)} Indian titles", "OK")
     return results, status
 
 
 # ==================================================================
-#  FOCAL POINT CINEMA NZ ("F") — CRACKED 6/6 FULL LIVE ADAPTER!
-#  Uses zero-Cloudflare Admit-One inline GlobalColumnData seat maps
-#  (s[4]=='3' physical seat, s[4]=='4' blocked wheelchair excluded,
-#   s[2]=='O' available, s[2]=='X' sold) + live /prices ($17/$20 NZD).
+#  FOCAL POINT CINEMA NZ
 # ==================================================================
 def parse_admit_one_seats(html_text: str) -> Tuple[int, int]:
     """
     Parse Admit-One inline `GlobalColumnData` JS array into (total_seats, sold_seats).
-    Verified on live Focal Point NZ sessions:
-      - s[4] == ''  -> aisle/spacer (excluded)
-      - s[4] == '4' and s[8] == 1 -> blocked wheelchair spot (excluded from sold/total)
-      - s[2] == 'O' -> open/available
-      - s[2] != 'O' -> sold/occupied ('X')
     """
     m = re.search(r"GlobalColumnData\s*=\s*(\[\[.*?\]\])\s*;", html_text, re.S)
     if not m:
@@ -1223,7 +1597,6 @@ def parse_admit_one_seats(html_text: str) -> Tuple[int, int]:
         gcd = ast.literal_eval(m.group(1))
     except Exception:
         return 0, 0
-
     total = 0
     sold = 0
     for row in gcd:
@@ -1235,7 +1608,6 @@ def parse_admit_one_seats(html_text: str) -> Tuple[int, int]:
             seat_type = str(s[4]).strip()
             if seat_type == "":
                 continue
-            # Exclude static blocked wheelchair spot observed as 'X' on empty shows
             if seat_type == "4" and len(s) > 8 and s[8] == 1:
                 continue
             total += 1
@@ -1245,7 +1617,6 @@ def parse_admit_one_seats(html_text: str) -> Tuple[int, int]:
 
 
 def fetch_focal_point_prices(hdrs: Dict[str, str]) -> Tuple[float, float]:
-    """Return (before_5pm_adult_nzd, from_5pm_adult_nzd) from focalpointcinema.co.nz/prices."""
     try:
         r = requests.get("https://www.focalpointcinema.co.nz/prices", headers=hdrs, timeout=TIMEOUT_HOYTS)
         if r.status_code == 200:
@@ -1259,10 +1630,10 @@ def fetch_focal_point_prices(hdrs: Dict[str, str]) -> Tuple[float, float]:
     return 17.0, 20.0
 
 
-def run_focal_point() -> Tuple[List[List], Dict]:
+def run_focal_point(registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     status = {
         "chain": "Focal Point Cinema NZ",
-        "code": "F",
+        "code": chain_display("F"),
         "country": "NZ",
         "ok": False,
         "moviesMatched": 0,
@@ -1287,26 +1658,29 @@ def run_focal_point() -> Tuple[List[List], Dict]:
     price_bef, price_aft = fetch_focal_point_prices(hdrs)
     results: List[List] = []
     matched_titles: Set[str] = set()
+    hit_reasons: Dict[str, str] = {}
+    lock = threading.Lock()
 
     def task(pc: str) -> Optional[List]:
         try:
-            r = requests.get(
-                f"https://fp-havelocknorth.admit-one.eu/seats/{pc}/",
-                headers=hdrs,
-                timeout=TIMEOUT_HOYTS,
-            )
+            r = requests.get(f"https://fp-havelocknorth.admit-one.eu/seats/{pc}/",
+                             headers=hdrs, timeout=TIMEOUT_HOYTS)
             if r.status_code != 200:
                 return None
             m_title = re.search(r"<title>\s*Focal Point Cinema\s*\(([^)]+)\)\s*</title>", r.text, re.I)
             if not m_title:
                 return None
             title = htmllib.unescape(m_title.group(1)).strip()
-            if not title_matches_indian(title):
+            if registry is not None:
+                ok, reason, _ = registry.match_title(title)
+            else:
+                ok = title_matches_indian(title)
+                reason = "keyword_or_hint" if ok else ""
+            if not ok:
                 return None
             m_dt = re.search(
                 r"\b(\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4})\s*\|\s*(\d{1,2}:\d{2})\b",
-                r.text,
-                re.I,
+                r.text, re.I,
             )
             if not m_dt:
                 return None
@@ -1316,8 +1690,10 @@ def run_focal_point() -> Tuple[List[List], Dict]:
             if total <= 0:
                 return None
             unit_price = price_aft if dt_obj.hour >= 17 else price_bef
-            matched_titles.add(title)
-            return [title, int(pc), iso_time, round(sold * unit_price, 2), total, sold, "F"]
+            with lock:
+                matched_titles.add(title)
+                hit_reasons[title] = reason
+            return [title, int(pc), iso_time, round(sold * unit_price, 2), total, sold, chain_display("F")]
         except Exception as e:
             log(f"FOCAL_POINT[NZ] perf={pc} failed: {e}", "WARN")
             return None
@@ -1327,36 +1703,41 @@ def run_focal_point() -> Tuple[List[List], Dict]:
             if rec:
                 results.append(rec)
 
+    by_title_cnt: Dict[str, int] = defaultdict(int)
+    for rec in results:
+        by_title_cnt[str(rec[0])] += 1
+    for tname, reason in sorted(hit_reasons.items()):
+        cnt = by_title_cnt.get(tname, 0)
+        if registry:
+            parsed = registry.record_chain_hit(tname, "Focal Point Cinema NZ",
+                                               chain_display("F"), reason, shows=cnt)
+        else:
+            parsed = parse_movie_title(tname)
+        log(f"  [TARGET Focal Point NZ] '{tname}' -> original='{parsed['originalTitle']}' shows={cnt} via={reason}", "DATA")
+
     status["ok"] = True
     status["moviesMatched"] = len(matched_titles)
     status["shows"] = len(results)
-    status["note"] = (
-        f"Cracked 6/6 Admit-One GlobalColumnData seat map across {len(perf_codes)} live perfCodes "
-        f"(wheelchair static spot excluded); NZ${price_bef:.2f}/NZ${price_aft:.2f} published prices."
-    )
+    status["note"] = f"Admit-One GlobalColumnData across {len(perf_codes)} perfCodes; NZ${price_bef:.2f}/NZ${price_aft:.2f}."
     log(f"FOCAL_POINT[NZ]: {len(results)} shows across {len(matched_titles)} Indian titles (scanned {len(perf_codes)} perfCodes)", "OK")
     return results, status
 
 
 # ==================================================================
-#  CINEMA NOVA AU ("N") — Partial 2/6 live (movies + exact showtimes)
-#  Seat selection requires session-bound ASP.NET visSelectTickets.aspx
+#  CINEMA NOVA AU  (partial)
 # ==================================================================
-def run_cinema_nova() -> Tuple[List[List], Dict]:
+def run_cinema_nova(registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     status = {
         "chain": "Cinema Nova AU",
-        "code": "N",
+        "code": chain_display("N"),
         "country": "AU",
-        "ok": False,
-        "moviesMatched": 0,
-        "shows": 0,
+        "ok": False, "moviesMatched": 0, "shows": 0,
         "pricing": "Checkout-bound ASP.NET (no public seat JSON)",
         "note": "",
     }
     if os.environ.get("ENABLE_CINEMA_NOVA", "1").strip() == "0":
         status["note"] = "Disabled via ENABLE_CINEMA_NOVA=0"
         return [], status
-
     base = "https://ticketing.cinemanova.com.au"
     hdrs = {"User-Agent": random.choice(USER_AGENTS)}
     movie_ids: Set[str] = set()
@@ -1376,47 +1757,53 @@ def run_cinema_nova() -> Tuple[List[List], Dict]:
             r = requests.get(f"{base}/Browsing/Movies/Details/{mid}", headers=hdrs, timeout=TIMEOUT_HOYTS)
             if r.status_code != 200:
                 continue
-            m_t = re.search(r"<h[123][^>]*class=\"[^\"]*boxout-title[^\"]*\"[^>]*>([^<]+)</", r.text, re.I) or re.search(r"<title>([^<|]+)", r.text, re.I)
+            m_t = (re.search(r'<h[123][^>]*class="[^"]*boxout-title[^"]*"[^>]*>([^<]+)</', r.text, re.I)
+                   or re.search(r"<title>([^<|]+)", r.text, re.I))
             title = htmllib.unescape(m_t.group(1)).strip() if m_t else ""
-            if not title or not title_matches_indian(title):
+            if not title:
+                continue
+            if registry is not None:
+                ok, reason, _ = registry.match_title(title)
+            else:
+                ok = title_matches_indian(title)
+                reason = "keyword_or_hint" if ok else ""
+            if not ok:
                 continue
             times = re.findall(r'txtSessionId=(\d+).*?<time\s+datetime="([^"]+)"', r.text, re.S | re.I)
             if times:
                 matched_titles.add(title)
                 shows_found += len(times)
+                if registry:
+                    parsed = registry.record_chain_hit(title, "Cinema Nova AU",
+                                                       chain_display("N"), reason, shows=len(times))
+                else:
+                    parsed = parse_movie_title(title)
+                log(f"  [TARGET Cinema Nova AU] '{title}' -> original='{parsed['originalTitle']}' showtimes={len(times)} via={reason}", "DATA")
         except Exception:
             continue
-
     status["ok"] = bool(movie_ids)
     status["moviesMatched"] = len(matched_titles)
     status["shows"] = shows_found
-    status["note"] = (
-        f"Live Vista WebClient catalog ({len(movie_ids)} films) + exact showtime discovery; "
-        f"OCAPI requires bearer token & seat maps are behind ASP.NET visSelectTickets.aspx."
-    )
-    log(f"NOVA[AU]: {shows_found} showtimes across {len(matched_titles)} Indian titles (catalog={len(movie_ids)})", "OK")
+    status["note"] = f"Live Vista WebClient ({len(movie_ids)} films); seat maps behind ASP.NET visSelectTickets.aspx."
+    log(f"NOVA[AU]: {shows_found} showtimes across {len(matched_titles)} Indian titles", "OK")
     return [], status
 
 
 # ==================================================================
-#  CINEPLEX QLD AU ("Q") — Partial 2/6 live (AJAX showtimes, 8 sites)
-#  /booking/{id} redirects to /Account/Login (seats require login)
+#  CINEPLEX QLD AU  (partial)
 # ==================================================================
-def run_cineplex_qld() -> Tuple[List[List], Dict]:
+def run_cineplex_qld(registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     status = {
         "chain": "Cineplex QLD AU",
-        "code": "Q",
+        "code": chain_display("Q"),
         "country": "AU",
-        "ok": False,
-        "moviesMatched": 0,
-        "shows": 0,
+        "ok": False, "moviesMatched": 0, "shows": 0,
         "pricing": "Behind user login (/Account/Login)",
         "note": "",
     }
     if os.environ.get("ENABLE_CINEPLEX", "1").strip() == "0":
         status["note"] = "Disabled via ENABLE_CINEPLEX=0"
         return [], status
-
     hdrs = {"User-Agent": random.choice(USER_AGENTS)}
     ajax_hdrs = {**hdrs, "X-Requested-With": "XMLHttpRequest"}
     movies: Dict[str, str] = {}
@@ -1435,9 +1822,15 @@ def run_cineplex_qld() -> Tuple[List[List], Dict]:
     matched_titles: Set[str] = set()
     shows_found = 0
     for mid, title in movies.items():
-        if not title_matches_indian(title):
+        if registry is not None:
+            ok, reason, _ = registry.match_title(title)
+        else:
+            ok = title_matches_indian(title)
+            reason = "keyword_or_hint" if ok else ""
+        if not ok:
             continue
         matched_titles.add(title)
+        cnt = 0
         try:
             sr = requests.get(
                 f"https://www.cineplex.com.au/Movie/GetMovieSessions?id={mid}&date={today}&cinemaLocation=SouthBank",
@@ -1445,44 +1838,44 @@ def run_cineplex_qld() -> Tuple[List[List], Dict]:
                 timeout=TIMEOUT_HOYTS,
             )
             if sr.status_code == 200:
-                shows_found += len(set(re.findall(r"/booking/(\d+)", sr.text)))
+                cnt = len(set(re.findall(r"/booking/(\d+)", sr.text)))
+                shows_found += cnt
         except Exception:
-            continue
+            pass
+        if registry:
+            parsed = registry.record_chain_hit(title, "Cineplex QLD AU",
+                                               chain_display("Q"), reason, shows=cnt)
+        else:
+            parsed = parse_movie_title(title)
+        log(f"  [TARGET Cineplex QLD AU] '{title}' -> original='{parsed['originalTitle']}' showtimes={cnt} via={reason}", "DATA")
 
     status["ok"] = bool(movies)
     status["moviesMatched"] = len(matched_titles)
     status["shows"] = shows_found
-    status["note"] = (
-        f"Live AJAX /Movie/GetMovieSessions ({len(movies)} films across 8 QLD cinemas); "
-        f"/booking/{{id}} redirects to /Account/Login so seat maps require authentication."
-    )
-    log(f"CINEPLEX[AU]: {shows_found} showtimes across {len(matched_titles)} Indian titles (catalog={len(movies)})", "OK")
+    status["note"] = f"Live AJAX showtimes ({len(movies)} films); seat maps require login."
+    log(f"CINEPLEX[AU]: {shows_found} showtimes across {len(matched_titles)} Indian titles", "OK")
     return [], status
 
 
 # ==================================================================
-#  PALACE CINEMAS AU ("P") — Partial live (movies + sessions)
-#  Checkout/seat API on buy.palacecinemas.com.au is AU geo-fenced (403)
+#  PALACE CINEMAS AU  (partial)
 # ==================================================================
-def run_palace() -> Tuple[List[List], Dict]:
+def run_palace(registry: Optional[DiscoveredMovieIndex] = None) -> Tuple[List[List], Dict]:
     status = {
         "chain": "Palace Cinemas AU",
-        "code": "P",
+        "code": chain_display("P"),
         "country": "AU",
-        "ok": False,
-        "moviesMatched": 0,
-        "shows": 0,
+        "ok": False, "moviesMatched": 0, "shows": 0,
         "pricing": "Requires AU proxy (geo-fenced checkout)",
         "note": "",
     }
     if os.environ.get("ENABLE_PALACE", "1").strip() == "0":
         status["note"] = "Disabled via ENABLE_PALACE=0"
         return [], status
-
     api_base = "https://prod-api.palace-cinemas.workers.dev"
     hdrs = {"User-Agent": random.choice(USER_AGENTS)}
     log("PALACE[AU]: checking Workers API for Indian movies across 7 localities", "STEP")
-    slugs: Dict[str, str] = {}
+    slugs: Dict[str, Tuple[str, str]] = {}
     for loc in PALACE_LOCALITIES:
         try:
             r = requests.get(f"{api_base}/movies?locality={loc}", headers=hdrs, timeout=TIMEOUT_HOYTS)
@@ -1490,85 +1883,94 @@ def run_palace() -> Tuple[List[List], Dict]:
                 continue
             for m in r.json():
                 title = m.get("title") or ""
-                if title_matches_indian(title) and m.get("slug"):
-                    slugs[m["slug"]] = title
+                if registry is not None:
+                    ok, reason, _ = registry.match_title(title)
+                else:
+                    ok = title_matches_indian(title)
+                    reason = "keyword_or_hint" if ok else ""
+                if ok and m.get("slug"):
+                    slugs[m["slug"]] = (title, reason)
         except Exception as e:
             log(f"PALACE[AU] locality {loc} failed: {e}", "WARN")
 
     status["moviesMatched"] = len(slugs)
     if not slugs:
         status["ok"] = True
-        status["note"] = "Workers API + Next.js sessions healthy; 0 Indian titles currently listed. Checkout seat API geo-fenced to AU IPs."
+        status["note"] = "Workers API healthy; 0 Indian titles currently listed."
         return [], status
 
     sessions_found = 0
-    for slug in slugs:
+    for slug, (title, reason) in slugs.items():
+        cnt = 0
         try:
             r = requests.get(f"https://www.palacecinemas.com.au/movies/{slug}", headers=hdrs, timeout=TIMEOUT_HOYTS)
             m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S)
             if m:
                 nd = json.loads(m.group(1))
                 for mv in (nd.get("props") or {}).get("pageProps", {}).get("sessions") or []:
-                    sessions_found += len(mv.get("sessions") or [])
+                    cnt += len(mv.get("sessions") or [])
+                sessions_found += cnt
         except Exception:
             pass
+        if registry:
+            parsed = registry.record_chain_hit(title, "Palace Cinemas AU",
+                                               chain_display("P"), reason, shows=cnt)
+        else:
+            parsed = parse_movie_title(title)
+        log(f"  [TARGET Palace AU] '{title}' -> original='{parsed['originalTitle']}' showtimes={cnt} via={reason}", "DATA")
 
     status["ok"] = True
     status["shows"] = sessions_found
-    status["note"] = (
-        f"Discovered {sessions_found} showtimes via Next.js __NEXT_DATA__; buy.palacecinemas.com.au/api/* is AU geo-fenced (HTTP 403 + reCAPTCHA). Set PALACE_PROXIES for AU exit IP."
-    )
-    log(f"PALACE[AU]: {len(slugs)} Indian titles, {sessions_found} showtimes (seat API geo-fenced)", "OK")
+    status["note"] = f"Discovered {sessions_found} showtimes; checkout geo-fenced (HTTP 403). Set PALACE_PROXIES for AU exit IP."
+    log(f"PALACE[AU]: {len(slugs)} Indian titles, {sessions_found} showtimes", "OK")
     return [], status
 
 
 # ==================================================================
-#  DIAGNOSTIC HOOKS — Village AU ("V") & Reading AU/NZ ("R")
+#  DIAGNOSTIC HOOKS — Village / Reading / IMAX
 # ==================================================================
-def probe_blocked_chain(code: str, name: str, country: str, url: str, env_proxy_var: str, reason: str) -> Dict:
+def probe_blocked_chain(code: str, name: str, country: str, url: str,
+                        env_proxy_var: str, reason: str) -> Dict:
     pool = env_pool(env_proxy_var)
     proxy = pool.next_proxy()
     sess = cffi_requests.Session(impersonate="chrome") if cffi_requests is not None else create_event_session()
     st_code = None
     try:
-        r = sess.get(url, headers={"User-Agent": random.choice(USER_AGENTS)}, proxies=proxy, timeout=15)
+        r = sess.get(url, headers={"User-Agent": random.choice(USER_AGENTS)},
+                     proxies=proxy, timeout=15)
         st_code = r.status_code
     except Exception as e:
         st_code = str(e)[:60]
     return {
         "chain": name,
-        "code": code,
+        "code": chain_display(code),
         "country": country,
-        "ok": False,
-        "moviesMatched": 0,
-        "shows": 0,
+        "ok": False, "moviesMatched": 0, "shows": 0,
         "pricing": "Blocked",
         "note": f"{reason} (probe={st_code}; proxy={'set' if proxy else 'unset via ' + env_proxy_var})",
     }
 
 
 # ==================================================================
-#  STORAGE — Production-grade merge, atomic write, guaranteed
-#  advance -> boxoffice rollover & disk-wide aggregation
+#  STORAGE — merge, atomic write, guaranteed advance -> boxoffice rollover
 # ==================================================================
 DATE_FILE_RE = re.compile(r"^(\d{4})[/\\](\d{2}-\d{2})\.json$")
 
 
 def get_data_base() -> str:
-    """Base directory holding boxoffice/advance/status folders (e.g. '.' or 'data-repo')."""
     base = os.environ.get("DATA_BASE", ".").strip()
     return base or "."
 
 
 def date_to_path(country_dir: str, bucket: str, date_str: str) -> str:
-    """Return '<DATA_BASE>/<country_dir> <bucket>/YYYY/MM-DD.json'."""
-    return os.path.join(get_data_base(), f"{country_dir} {bucket}", date_str[:4], f"{date_str[5:]}.json")
+    return os.path.join(get_data_base(), f"{country_dir} {bucket}",
+                        date_str[:4], f"{date_str[5:]}.json")
 
 
 def load_records_map(path: str) -> Tuple[Dict[str, List], bool]:
     """
-    Load a compact day-wise JSON file into a dict keyed by 'SRC:ID'.
-    Returns (records_map, loaded_ok).
+    Load a compact day-wise JSON file into a dict keyed by 'CHAIN:ID'.
+    Normalizes legacy short codes ('H') to display names ('HOYTS').
     """
     records: Dict[str, List] = {}
     if not os.path.exists(path):
@@ -1581,7 +1983,8 @@ def load_records_map(path: str) -> Tuple[Dict[str, List], bool]:
             return records, False
         for r in data:
             if isinstance(r, list) and len(r) >= 7:
-                key = f"{str(r[IDX_SRC]).strip().upper()}:{r[IDX_ID]}"
+                src = normalize_chain_src(r[IDX_SRC])
+                key = f"{src}:{r[IDX_ID]}"
                 records[key] = [
                     str(r[IDX_MOVIE] or ""),
                     r[IDX_ID],
@@ -1589,7 +1992,7 @@ def load_records_map(path: str) -> Tuple[Dict[str, List], bool]:
                     round(float(r[IDX_GROSS] or 0.0), 2),
                     int(r[IDX_SEATS] or 0),
                     int(r[IDX_SOLD] or 0),
-                    str(r[IDX_SRC]).strip().upper(),
+                    src,
                 ]
         return records, True
     except Exception as e:
@@ -1600,16 +2003,10 @@ def load_records_map(path: str) -> Tuple[Dict[str, List], bool]:
 def merge_record(old: List, new: List) -> Tuple[List, bool]:
     """
     Safely merge a newly fetched record into an existing stored record.
-
-    Production guarantees:
-      * Never wipes previously recorded real sales (old_sold > 0) with a
-        degraded zero-sales fallback (new_sold == 0 and new_gross == 0).
-      * Upgrades gross if a session moves from SeatsAvailable fallback to real pricing.
-      * Allows genuine live updates including small ticket refunds (new_sold > 0).
+    Never wipes recorded sales with a degraded fallback. Allows real refunds.
     """
     merged = list(old)
     changed = False
-
     new_movie = str(new[IDX_MOVIE] or "").strip()
     new_time = str(new[IDX_TIME] or "").strip()
     if new_movie and new_movie != merged[IDX_MOVIE]:
@@ -1622,7 +2019,6 @@ def merge_record(old: List, new: List) -> Tuple[List, bool]:
     old_gross = round(float(old[IDX_GROSS] or 0.0), 2)
     old_seats = int(old[IDX_SEATS] or 0)
     old_sold = int(old[IDX_SOLD] or 0)
-
     new_gross = round(float(new[IDX_GROSS] or 0.0), 2)
     new_seats = int(new[IDX_SEATS] or 0)
     new_sold = int(new[IDX_SOLD] or 0)
@@ -1631,7 +2027,6 @@ def merge_record(old: List, new: List) -> Tuple[List, bool]:
     if is_degraded_fallback:
         return merged, changed
 
-    # Preserve higher seat capacity when a fallback only had SeatsAvailable
     target_seats = new_seats if (new_seats > 0 or old_seats == 0) else old_seats
     if new_sold == old_sold and new_gross == 0.0 and old_gross > 0.0:
         target_gross = old_gross
@@ -1648,12 +2043,10 @@ def merge_record(old: List, new: List) -> Tuple[List, bool]:
     if new_sold != old_sold:
         merged[IDX_SOLD] = new_sold
         changed = True
-
     return merged, changed
 
 
 def write_json_atomic(path: str, payload, *, indent: Optional[int] = None) -> None:
-    """Write JSON atomically via temp file + os.replace to prevent partial files."""
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -1673,36 +2066,24 @@ def sorted_records(records_map: Dict[str, List]) -> List[List]:
     )
 
 
-def merge_and_save(
-    path: str,
-    new_records: List[List],
-    seed_records: Optional[List[List]] = None,
-) -> Dict:
-    """
-    Merge existing file + optional seed_records (e.g., from advance/) + new_records.
-    Always writes deterministically sorted JSON when any record is added/updated or file is missing.
-    """
+def merge_and_save(path: str, new_records: List[List],
+                   seed_records: Optional[List[List]] = None) -> Dict:
     file_existed = os.path.exists(path)
     existing, loaded_ok = load_records_map(path)
-
-    # Guard against overwriting a corrupted existing file with empty data
     if file_existed and not loaded_ok and not new_records and not seed_records:
-        return {"path": path, "added": 0, "updated": 0, "rolledOver": 0, "total": 0, "written": False}
-
+        return {"path": path, "added": 0, "updated": 0, "rolledOver": 0,
+                "total": 0, "written": False}
     added = updated = rolled_over = 0
 
-    # 1. Seed from advance/ first so NO advance show is ever missed in boxoffice/
+    # 1. Seed from advance/ first
     for rec in seed_records or []:
         if not isinstance(rec, list) or len(rec) < 7:
             continue
         norm_rec = [
-            str(rec[IDX_MOVIE] or ""),
-            rec[IDX_ID],
-            str(rec[IDX_TIME] or ""),
+            str(rec[IDX_MOVIE] or ""), rec[IDX_ID], str(rec[IDX_TIME] or ""),
             round(float(rec[IDX_GROSS] or 0.0), 2),
-            int(rec[IDX_SEATS] or 0),
-            int(rec[IDX_SOLD] or 0),
-            str(rec[IDX_SRC]).strip().upper(),
+            int(rec[IDX_SEATS] or 0), int(rec[IDX_SOLD] or 0),
+            normalize_chain_src(rec[IDX_SRC]),
         ]
         key = f"{norm_rec[IDX_SRC]}:{norm_rec[IDX_ID]}"
         if key in existing:
@@ -1714,18 +2095,15 @@ def merge_and_save(
             existing[key] = norm_rec
             rolled_over += 1
 
-    # 2. Merge live newly fetched records
+    # 2. Merge live
     for rec in new_records:
         if not isinstance(rec, list) or len(rec) < 7:
             continue
         norm_rec = [
-            str(rec[IDX_MOVIE] or ""),
-            rec[IDX_ID],
-            str(rec[IDX_TIME] or ""),
+            str(rec[IDX_MOVIE] or ""), rec[IDX_ID], str(rec[IDX_TIME] or ""),
             round(float(rec[IDX_GROSS] or 0.0), 2),
-            int(rec[IDX_SEATS] or 0),
-            int(rec[IDX_SOLD] or 0),
-            str(rec[IDX_SRC]).strip().upper(),
+            int(rec[IDX_SEATS] or 0), int(rec[IDX_SOLD] or 0),
+            normalize_chain_src(rec[IDX_SRC]),
         ]
         key = f"{norm_rec[IDX_SRC]}:{norm_rec[IDX_ID]}"
         if key in existing:
@@ -1744,26 +2122,15 @@ def merge_and_save(
 
     total_sold = sum(int(r[IDX_SOLD] or 0) for r in existing.values())
     total_gross = round(sum(float(r[IDX_GROSS] or 0.0) for r in existing.values()), 2)
-    log(
-        f"{path}: +{added} new, +{rolled_over} rolled, ~{updated} updated, "
+    log(f"{path}: +{added} new, +{rolled_over} rolled, ~{updated} updated, "
         f"total={len(existing)}, sold={total_sold}, gross=${total_gross:.2f}"
-        + (" [saved]" if written else " [unchanged]"),
-        "OK",
-    )
-    return {
-        "path": path,
-        "added": added,
-        "updated": updated,
-        "rolledOver": rolled_over,
-        "total": len(existing),
-        "sold": total_sold,
-        "gross": total_gross,
-        "written": written,
-    }
+        + (" [saved]" if written else " [unchanged]"), "OK")
+    return {"path": path, "added": added, "updated": updated,
+            "rolledOver": rolled_over, "total": len(existing),
+            "sold": total_sold, "gross": total_gross, "written": written}
 
 
 def list_bucket_files(country_dir: str, bucket: str) -> Dict[str, str]:
-    """Return { 'YYYY-MM-DD': path } for all JSON files inside '<DATA_BASE>/<country_dir> <bucket>/'."""
     root = os.path.join(get_data_base(), f"{country_dir} {bucket}")
     found: Dict[str, str] = {}
     if not os.path.isdir(root):
@@ -1781,23 +2148,8 @@ def list_bucket_files(country_dir: str, bucket: str) -> Dict[str, str]:
     return found
 
 
-def reconcile_and_save_country(
-    country_key: str,
-    country_dir: str,
-    today_str: str,
-    live_records: List[List],
-) -> Dict:
-    """
-    Production routing & rollover engine:
-      1. Routes live records with date == today -> '<country> boxoffice/YYYY/MM-DD.json'
-         (merges existing boxoffice + ALL advance shows for date <= today + live shows).
-      2. Routes live records with date >  today -> '<country> advance/YYYY/MM-DD.json'
-         (merges existing advance + live shows so no future show is ever lost).
-      3. Scans ALL existing '<country> advance/YYYY/MM-DD.json' where date <= today
-         (including today AND any missed past dates from skipped CI runs!) and guarantees
-         every single show from advance is seeded into '<country> boxoffice/YYYY/MM-DD.json'.
-      4. NEVER deletes or modifies existing advance files during boxoffice rollover.
-    """
+def reconcile_and_save_country(country_key: str, country_dir: str, today_str: str,
+                               live_records: List[List]) -> Dict:
     live_by_date: Dict[str, List[List]] = defaultdict(list)
     for rec in live_records:
         d = str(rec[IDX_TIME] or "").split("T")[0].strip()
@@ -1806,36 +2158,24 @@ def reconcile_and_save_country(
 
     advance_files = list_bucket_files(country_dir, "advance")
     rollover_dates = sorted(d for d in advance_files if d <= today_str)
-    all_boxoffice_dates = sorted(
-        set(rollover_dates) | {d for d in live_by_date if d == today_str}
-    )
+    all_boxoffice_dates = sorted(set(rollover_dates) | {d for d in live_by_date if d == today_str})
     all_advance_dates = sorted(d for d in live_by_date if d > today_str)
 
     stats = {
-        "country": country_key,
-        "today": today_str,
+        "country": country_key, "today": today_str,
         "liveRecords": len(live_records),
-        "boxofficeFilesTouched": 0,
-        "advanceFilesTouched": 0,
-        "added": 0,
-        "updated": 0,
-        "rolledOver": 0,
-        "filesWritten": [],
+        "boxofficeFilesTouched": 0, "advanceFilesTouched": 0,
+        "added": 0, "updated": 0, "rolledOver": 0, "filesWritten": [],
     }
 
-    # A) Box office dates (today + any advance dates <= today) — advance files kept intact!
     for date_str in all_boxoffice_dates:
         seed_records: List[List] = []
         adv_path = advance_files.get(date_str)
         if adv_path:
             adv_map, _ = load_records_map(adv_path)
             seed_records = list(adv_map.values())
-            log(
-                f"ROLLOVER[{country_key}] {date_str}: seeding {len(seed_records)} "
-                f"advance show(s) into boxoffice (advance file preserved)",
-                "STEP",
-            )
-
+            log(f"ROLLOVER[{country_key}] {date_str}: seeding {len(seed_records)} "
+                f"advance show(s) into boxoffice", "STEP")
         bo_path = date_to_path(country_dir, "boxoffice", date_str)
         res = merge_and_save(bo_path, live_by_date.get(date_str, []), seed_records=seed_records)
         stats["added"] += res["added"]
@@ -1845,7 +2185,6 @@ def reconcile_and_save_country(
             stats["boxofficeFilesTouched"] += 1
             stats["filesWritten"].append(os.path.relpath(bo_path, get_data_base()))
 
-    # B) Advance dates (strictly future: date > today)
     for date_str in all_advance_dates:
         adv_path = date_to_path(country_dir, "advance", date_str)
         res = merge_and_save(adv_path, live_by_date[date_str])
@@ -1854,18 +2193,15 @@ def reconcile_and_save_country(
         if res["written"]:
             stats["advanceFilesTouched"] += 1
             stats["filesWritten"].append(os.path.relpath(adv_path, get_data_base()))
-
     return stats
 
 
 def build_disk_summary() -> Dict:
-    """Aggregate totals across ALL boxoffice/ and advance/ JSON files currently on disk."""
     summary: Dict[str, Dict] = {}
     for country_key, cfg in COUNTRIES.items():
         cdir = cfg["dir"]
         c_summary: Dict[str, Dict] = {"boxoffice": {}, "advance": {}}
         totals = {"shows": 0, "seats": 0, "sold": 0, "gross": 0.0, "files": 0}
-
         for bucket in ("boxoffice", "advance"):
             for date_str, fpath in sorted(list_bucket_files(cdir, bucket).items()):
                 rec_map, _ = load_records_map(fpath)
@@ -1874,27 +2210,21 @@ def build_disk_summary() -> Dict:
                 sold = sum(int(r[IDX_SOLD] or 0) for r in rec_map.values())
                 gross = round(sum(float(r[IDX_GROSS] or 0.0) for r in rec_map.values()), 2)
                 occ = round((sold / seats * 100.0) if seats > 0 else 0.0, 2)
-                c_summary[bucket][date_str] = {
-                    "shows": shows,
-                    "seats": seats,
-                    "sold": sold,
-                    "gross": gross,
-                    "occupancy": occ,
-                }
+                c_summary[bucket][date_str] = {"shows": shows, "seats": seats,
+                                               "sold": sold, "gross": gross, "occupancy": occ}
                 totals["shows"] += shows
                 totals["seats"] += seats
                 totals["sold"] += sold
                 totals["gross"] = round(totals["gross"] + gross, 2)
                 totals["files"] += 1
-
-        totals["occupancy"] = round(
-            (totals["sold"] / totals["seats"] * 100.0) if totals["seats"] > 0 else 0.0, 2
-        )
+        totals["occupancy"] = round((totals["sold"] / totals["seats"] * 100.0)
+                                    if totals["seats"] > 0 else 0.0, 2)
         summary[country_key] = {"totals": totals, **c_summary}
     return summary
 
 
-def save_run_status(chain_statuses: List[Dict], country_stats: List[Dict]) -> None:
+def save_run_status(chain_statuses: List[Dict], country_stats: List[Dict],
+                    movie_discovery: Optional[Dict[str, List[Dict]]] = None) -> None:
     status_dir = os.path.join(get_data_base(), "status")
     os.makedirs(status_dir, exist_ok=True)
     total_added = sum(s["added"] for s in country_stats)
@@ -1908,14 +2238,13 @@ def save_run_status(chain_statuses: List[Dict], country_stats: List[Dict]) -> No
         "githubRunId": os.environ.get("GITHUB_RUN_ID", ""),
         "defaultAtp": ATP,
         "totals": {
-            "added": total_added,
-            "updated": total_updated,
-            "rolledOver": total_rolled,
-            "filesWritten": len(files_written),
+            "added": total_added, "updated": total_updated,
+            "rolledOver": total_rolled, "filesWritten": len(files_written),
         },
         "filesWritten": files_written,
         "countries": country_stats,
         "chains": chain_statuses,
+        "movieDiscovery": movie_discovery or {},
     }
     write_json_atomic(os.path.join(status_dir, "latest.json"), latest_payload, indent=2)
 
@@ -1924,12 +2253,207 @@ def save_run_status(chain_statuses: List[Dict], country_stats: List[Dict]) -> No
         "countries": disk_summary,
     }
     write_json_atomic(os.path.join(status_dir, "summary.json"), summary_payload, indent=2)
-    log(
-        f"{os.path.join(status_dir, 'latest.json')} + summary.json updated "
-        f"(+{total_added} new, +{total_rolled} rolled, ~{total_updated} updated, "
-        f"{len(files_written)} data files written)",
-        "OK",
-    )
+    log(f"{os.path.join(status_dir, 'latest.json')} + summary.json updated "
+        f"(+{total_added} new, +{total_rolled} rolled, ~{total_updated} updated)", "OK")
+
+
+# ==================================================================
+#  BUILD SUMMARIES  (merged from build_summaries.py)
+#  Runs automatically at the end of every scrape.
+#  Outputs:
+#     <DATA_BASE>/australia data/<slug>.json
+#     <DATA_BASE>/newzealand data/<slug>.json
+# ==================================================================
+PRIMARY_CHAIN_BUCKETS = ("HOYTS", "Event Cinemas")
+
+
+def movie_slug(raw_name: str) -> str:
+    parsed = parse_movie_title(raw_name or "")
+    base = parsed.get("originalTitle") or raw_name or ""
+    s = base.strip().lower()
+    s = s.replace("’", "").replace("‘", "").replace("'", "")
+    s = s.replace("&", " and ")
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s
+
+
+def pick_display_name(slug_names: Dict[str, int]) -> str:
+    if not slug_names:
+        return ""
+    cleaned: Dict[str, int] = {}
+    for raw, count in slug_names.items():
+        c = re.sub(r"\s*\([^)]*\)\s*$", "", raw).strip()
+        if c:
+            cleaned[c] = cleaned.get(c, 0) + count
+    if not cleaned:
+        return next(iter(slug_names))
+    return max(cleaned.items(), key=lambda kv: (kv[1], -len(kv[0]), kv[0]))[0]
+
+
+def _summary_empty_stats() -> Dict:
+    out = {"shows": 0, "seats": 0, "sold": 0, "gross": 0.0}
+    for name in PRIMARY_CHAIN_BUCKETS:
+        out[name] = {"shows": 0, "seats": 0, "sold": 0, "gross": 0.0}
+    return out
+
+
+def _summary_add_to_stats(stats: Dict, src: str, seats: int, sold: int, gross: float) -> None:
+    stats["shows"] += 1
+    stats["seats"] += seats
+    stats["sold"] += sold
+    stats["gross"] += gross
+    if src in PRIMARY_CHAIN_BUCKETS:
+        stats[src]["shows"] += 1
+        stats[src]["seats"] += seats
+        stats[src]["sold"] += sold
+        stats[src]["gross"] += gross
+
+
+def _summary_finalize_stats(stats: Dict) -> Dict:
+    stats["gross"] = round(stats["gross"], 2)
+    for name in PRIMARY_CHAIN_BUCKETS:
+        stats[name]["gross"] = round(stats[name]["gross"], 2)
+    return stats
+
+
+def load_country_summary_records(country_dir: str) -> List[List]:
+    by_key: Dict[str, List] = {}
+    for path in sorted(list_bucket_files(country_dir, "advance").values()):
+        m, _ = load_records_map(path)
+        for k, v in m.items():
+            by_key[k] = v
+    for path in sorted(list_bucket_files(country_dir, "boxoffice").values()):
+        m, _ = load_records_map(path)
+        for k, v in m.items():
+            by_key[k] = v
+    return list(by_key.values())
+
+
+def build_movie_summaries(records: List[List]) -> Dict[str, Dict]:
+    slug_names: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    slug_days: Dict[str, Dict[str, Dict]] = defaultdict(lambda: defaultdict(_summary_empty_stats))
+
+    for r in records:
+        raw_name = (r[IDX_MOVIE] or "").strip()
+        if not raw_name:
+            continue
+        slug = movie_slug(raw_name)
+        if not slug:
+            continue
+        slug_names[slug][raw_name] += 1
+        date = (r[IDX_TIME] or "").split("T")[0]
+        if not date:
+            continue
+        src = normalize_chain_src(r[IDX_SRC])
+        gross = float(r[IDX_GROSS] or 0.0)
+        seats = int(r[IDX_SEATS] or 0)
+        sold = int(r[IDX_SOLD] or 0)
+        _summary_add_to_stats(slug_days[slug][date], src, seats, sold, gross)
+
+    summaries: Dict[str, Dict] = {}
+    for slug, days_map in slug_days.items():
+        display = pick_display_name(slug_names[slug])
+        days_out: Dict[str, Dict] = {}
+        totals = _summary_empty_stats()
+        for date in sorted(days_map.keys()):
+            day_stats = _summary_finalize_stats(days_map[date])
+            days_out[date] = day_stats
+            totals["shows"] += day_stats["shows"]
+            totals["seats"] += day_stats["seats"]
+            totals["sold"] += day_stats["sold"]
+            totals["gross"] += day_stats["gross"]
+            for name in PRIMARY_CHAIN_BUCKETS:
+                totals[name]["shows"] += day_stats[name]["shows"]
+                totals[name]["seats"] += day_stats[name]["seats"]
+                totals[name]["sold"] += day_stats[name]["sold"]
+                totals[name]["gross"] += day_stats[name]["gross"]
+        _summary_finalize_stats(totals)
+        summaries[slug] = {"movie": display, "days": days_out, "totals": totals}
+    return summaries
+
+
+def save_movie_summaries(summaries: Dict[str, Dict], out_dir: str) -> None:
+    os.makedirs(out_dir, exist_ok=True)
+    for fname in os.listdir(out_dir):
+        if fname.endswith(".json"):
+            try:
+                os.remove(os.path.join(out_dir, fname))
+            except OSError:
+                pass
+    for slug, data in summaries.items():
+        path = os.path.join(out_dir, f"{slug}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
+    log(f"  {out_dir}: wrote {len(summaries)} movie summary file(s)", "OK")
+
+
+def run_build_summaries() -> None:
+    log("Building per-movie summaries...", "STEP")
+    for country_key, cfg in COUNTRIES.items():
+        cdir = cfg["dir"]
+        records = load_country_summary_records(cdir)
+        if not records:
+            log(f"  {country_key}: no records — skipping summary build", "INFO")
+            continue
+        summaries = build_movie_summaries(records)
+        out_dir = os.path.join(get_data_base(), f"{cdir} data")
+        save_movie_summaries(summaries, out_dir)
+    log("Per-movie summaries complete.", "OK")
+
+
+# ==================================================================
+#  CUSTOM DATE OVERRIDE (CUSTOM_DATE_FILE / TARGET_DATE / today)
+# ==================================================================
+def _parse_custom_date_yaml_naive(text: str) -> List[str]:
+    dates: List[str] = []
+    in_dates = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("dates:"):
+            in_dates = True
+            continue
+        if in_dates and stripped.startswith("-"):
+            val = stripped[1:].strip().strip('"').strip("'")
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", val):
+                dates.append(val)
+    return dates
+
+
+def load_custom_date_config() -> Tuple[Optional[str], bool]:
+    """Return (date_str, filter_records) from CUSTOM_DATE_FILE YAML."""
+    path = os.environ.get("CUSTOM_DATE_FILE", "").strip()
+    if not path or not os.path.exists(path):
+        return None, False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        log(f"custom date file unreadable: {e}", "WARN")
+        return None, False
+
+    dates: List[str] = []
+    filter_records = True
+    if _yaml is not None:
+        try:
+            data = _yaml.safe_load(text) or {}
+            dates = list(data.get("dates") or [])
+            filter_records = bool(data.get("filter_records", True))
+        except Exception:
+            dates = _parse_custom_date_yaml_naive(text)
+    else:
+        dates = _parse_custom_date_yaml_naive(text)
+
+    if not dates:
+        log(f"custom date file has no valid dates: {path}", "WARN")
+        return None, False
+
+    d = str(dates[0]).strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+        log(f"custom date file first date invalid: {d!r}", "WARN")
+        return None, False
+    return d, filter_records
 
 
 # ==================================================================
@@ -1937,135 +2461,157 @@ def save_run_status(chain_statuses: List[Dict], country_stats: List[Dict]) -> No
 # ==================================================================
 def main():
     started = time.time()
-    target_date_override = os.environ.get("TARGET_DATE", "").strip()
+
+    custom_date, filter_records = load_custom_date_config()
+    if custom_date:
+        log(f"Custom date override active: {custom_date} (filter_records={filter_records})", "STEP")
+
+    target_date_override = (custom_date or os.environ.get("TARGET_DATE", "").strip())
+
     log(
-        f"Merged AU+NZ scraper v4 (18 chains/groups + advance-preserving rollover) starting | "
+        f"Merged AU+NZ scraper v6 (display chain names + merged summaries + custom date) starting | "
         f"Python {sys.version.split()[0]} | DATA_BASE={get_data_base()} "
         f"| curl_cffi={'yes' if cffi_requests else 'no'} | fallback ATP={ATP}",
         "STEP",
     )
     chain_statuses: List[Dict] = []
     country_stats: List[Dict] = []
+    movie_discovery: Dict[str, List[Dict]] = {}
 
     for country_key in ("AU", "NZ"):
         cfg = COUNTRIES[country_key]
         tz = get_tz(country_key)
-        today = (
-            target_date_override
-            if re.match(r"^\d{4}-\d{2}-\d{2}$", target_date_override)
-            else datetime.now(tz).strftime("%Y-%m-%d")
-        )
+        today = (target_date_override
+                 if re.match(r"^\d{4}-\d{2}-\d{2}$", target_date_override)
+                 else datetime.now(tz).strftime("%Y-%m-%d"))
         log(f"════════ {cfg['label']} ({country_key}) | today={today} ════════", "STEP")
 
         records: List[List] = []
+        registry = DiscoveredMovieIndex(INDIAN_TITLE_HINTS)
 
-        # 1. Hoyts (with REAL per-area ticket pricing!)
+        # 1. HOYTS
         try:
-            r, st = run_hoyts(country_key)
+            r, st = run_hoyts(country_key, registry=registry)
             records += r
             chain_statuses.append(st)
         except Exception as e:
             log(f"HOYTS[{country_key}] aborted: {e}", "ERR")
-            chain_statuses.append({"chain": f"Hoyts {country_key}", "code": "H", "country": country_key, "ok": False, "shows": 0, "note": str(e)})
+            chain_statuses.append({
+                "chain": f"Hoyts {country_key}", "code": chain_display("H"),
+                "country": country_key, "ok": False, "shows": 0, "note": str(e),
+            })
 
-        # 2. Event Cinemas (exact event-new-working.py cloudscraper method)
+        # 2. Event Cinemas
         try:
-            r, st = run_event(country_key)
+            r, st = run_event(country_key, registry=registry)
             records += r
             chain_statuses.append(st)
         except Exception as e:
             log(f"EVENT[{country_key}] aborted: {e}", "ERR")
-            chain_statuses.append({"chain": f"Event {country_key}", "code": "E", "country": country_key, "ok": False, "shows": 0, "note": str(e)})
+            chain_statuses.append({
+                "chain": f"Event {country_key}", "code": chain_display("E"),
+                "country": country_key, "ok": False, "shows": 0, "note": str(e),
+            })
 
-        # 3. Indy Systems GraphQL chains (Showbiz AU + Dendy AU)
+        registry.log_discovery_summary(country_key)
+
+        # 3. Indy GraphQL chains
         for code, icfg in INDY_CHAINS.items():
             if icfg["country"] != country_key:
                 continue
             try:
-                r, st = run_indy_chain(code)
+                r, st = run_indy_chain(code, registry=registry)
                 records += r
                 chain_statuses.append(st)
             except Exception as e:
                 log(f"{icfg['label']}[{country_key}] aborted: {e}", "ERR")
-                chain_statuses.append({"chain": f"{icfg['label']} {country_key}", "code": code, "country": country_key, "ok": False, "shows": 0, "note": str(e)})
+                chain_statuses.append({
+                    "chain": f"{icfg['label']} {country_key}", "code": chain_display(code),
+                    "country": country_key, "ok": False, "shows": 0, "note": str(e),
+                })
 
-        # 4. AU-only chains (Limelight 6/6 live, Palace partial/geo-fenced, Village & Reading diagnostics)
+        # 4. Country-specific secondary chains
         if country_key == "AU":
             try:
-                r, st = run_limelight()
+                r, st = run_limelight(registry=registry)
                 records += r
                 chain_statuses.append(st)
             except Exception as e:
                 log(f"LIMELIGHT[AU] aborted: {e}", "ERR")
-                chain_statuses.append({"chain": "Limelight Cinemas AU", "code": "L", "country": "AU", "ok": False, "shows": 0, "note": str(e)})
-
+                chain_statuses.append({
+                    "chain": "Limelight Cinemas AU", "code": chain_display("L"),
+                    "country": "AU", "ok": False, "shows": 0, "note": str(e),
+                })
             try:
-                r, st = run_palace()
+                r, st = run_palace(registry=registry)
                 records += r
                 chain_statuses.append(st)
             except Exception as e:
                 log(f"PALACE[AU] aborted: {e}", "ERR")
-                chain_statuses.append({"chain": "Palace Cinemas AU", "code": "P", "country": "AU", "ok": False, "shows": 0, "note": str(e)})
-
+                chain_statuses.append({
+                    "chain": "Palace Cinemas AU", "code": chain_display("P"),
+                    "country": "AU", "ok": False, "shows": 0, "note": str(e),
+                })
             try:
-                r, st = run_cinema_nova()
+                r, st = run_cinema_nova(registry=registry)
                 records += r
                 chain_statuses.append(st)
             except Exception as e:
                 log(f"NOVA[AU] aborted: {e}", "ERR")
-                chain_statuses.append({"chain": "Cinema Nova AU", "code": "N", "country": "AU", "ok": False, "shows": 0, "note": str(e)})
-
+                chain_statuses.append({
+                    "chain": "Cinema Nova AU", "code": chain_display("N"),
+                    "country": "AU", "ok": False, "shows": 0, "note": str(e),
+                })
             try:
-                r, st = run_cineplex_qld()
+                r, st = run_cineplex_qld(registry=registry)
                 records += r
                 chain_statuses.append(st)
             except Exception as e:
                 log(f"CINEPLEX[AU] aborted: {e}", "ERR")
-                chain_statuses.append({"chain": "Cineplex QLD AU", "code": "Q", "country": "AU", "ok": False, "shows": 0, "note": str(e)})
-
-            chain_statuses.append(
-                probe_blocked_chain(
-                    "I", "IMAX Melbourne AU", "AU",
-                    "https://web.imaxmelbourne.com.au/",
-                    "IMAX_PROXIES",
-                    "Vista Lumos (web.imaxmelbourne.com.au / lumos.website) Cloudflare WAF 403 even in headless Chromium",
-                )
-            )
-            chain_statuses.append(
-                probe_blocked_chain(
-                    "V", "Village Cinemas AU", "AU",
-                    "https://api.villagecinemas.com.au/",
-                    "VILLAGE_PROXIES",
-                    "Cloudflare WAF 403 block on plain HTTP & headless Chromium",
-                )
-            )
-            chain_statuses.append(
-                probe_blocked_chain(
-                    "R", "Reading Cinemas AU", "AU",
-                    "https://readingcinemas.com.au/static/js/main.92b2c8df.js",
-                    "READING_PROXIES",
-                    "S3 SPA returns HTML fallback; api.readingcinemas.com.au rejects TLS (alert 40)",
-                )
-            )
+                chain_statuses.append({
+                    "chain": "Cineplex QLD AU", "code": chain_display("Q"),
+                    "country": "AU", "ok": False, "shows": 0, "note": str(e),
+                })
+            chain_statuses.append(probe_blocked_chain(
+                "I", "IMAX Melbourne AU", "AU",
+                "https://web.imaxmelbourne.com.au/", "IMAX_PROXIES",
+                "Vista Lumos Cloudflare WAF 403 even in headless Chromium"))
+            chain_statuses.append(probe_blocked_chain(
+                "V", "Village Cinemas AU", "AU",
+                "https://api.villagecinemas.com.au/", "VILLAGE_PROXIES",
+                "Cloudflare WAF 403 block on plain HTTP & headless Chromium"))
+            chain_statuses.append(probe_blocked_chain(
+                "R", "Reading Cinemas AU", "AU",
+                "https://readingcinemas.com.au/static/js/main.92b2c8df.js", "READING_PROXIES",
+                "S3 SPA returns HTML fallback; api.readingcinemas.com.au rejects TLS"))
         else:
             try:
-                r, st = run_focal_point()
+                r, st = run_focal_point(registry=registry)
                 records += r
                 chain_statuses.append(st)
             except Exception as e:
                 log(f"FOCAL_POINT[NZ] aborted: {e}", "ERR")
-                chain_statuses.append({"chain": "Focal Point Cinema NZ", "code": "F", "country": "NZ", "ok": False, "shows": 0, "note": str(e)})
+                chain_statuses.append({
+                    "chain": "Focal Point Cinema NZ", "code": chain_display("F"),
+                    "country": "NZ", "ok": False, "shows": 0, "note": str(e),
+                })
+            chain_statuses.append(probe_blocked_chain(
+                "R", "Reading Cinemas NZ", "NZ",
+                "https://readingcinemas.co.nz/", "READING_PROXIES",
+                "Same S3 SPA fallback + unreadable API host as Reading AU"))
 
-            chain_statuses.append(
-                probe_blocked_chain(
-                    "R", "Reading Cinemas NZ", "NZ",
-                    "https://readingcinemas.co.nz/",
-                    "READING_PROXIES",
-                    "Same S3 SPA fallback + unreadable API host as Reading AU",
-                )
-            )
+        registry.log_targeting_report(country_key)
+        movie_discovery[country_key] = registry.to_list()
 
-        # ALWAYS reconcile advance -> boxoffice even if live fetch returned 0 shows!
+        # Optional: filter live records to the custom date only
+        if filter_records and target_date_override and re.match(r"^\d{4}-\d{2}-\d{2}$", target_date_override):
+            before = len(records)
+            records = [
+                r for r in records
+                if str(r[IDX_TIME] or "").split("T")[0] == target_date_override
+            ]
+            log(f"Date filter [{country_key}]: {len(records)}/{before} records match {target_date_override}", "INFO")
+
         cstats = reconcile_and_save_country(
             country_key=country_key,
             country_dir=cfg["dir"],
@@ -2074,7 +2620,8 @@ def main():
         )
         country_stats.append(cstats)
 
-    save_run_status(chain_statuses, country_stats)
+    save_run_status(chain_statuses, country_stats, movie_discovery=movie_discovery)
+    run_build_summaries()
     log(f"Done in {time.time() - started:.1f}s", "OK")
 
 
