@@ -1,5 +1,13 @@
+# Both packages ship a module called `cloudscraper`; installing the base
+# first and enhanced second lets the fork's files win the name collision.
+cloudscraper==1.2.71
+cloudscraper-enhanced
 requests>=2.32.3
-cloudscraper>=1.2.71
-curl_cffi>=0.7.0
-brotli>=1.1.0
-tzdata>=2024.2
+brotli
+tzdata
+requests>=2.32.3
+urllib3>=2.2.0
+curl-cffi>=0.7.3
+pandas>=2.2.3
+patchright>=1.49.0
+PySocks>=1.7.1
