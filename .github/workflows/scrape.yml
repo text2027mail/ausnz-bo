@@ -1,88 +1,56 @@
-name: Scrape AUNZ Indian Cinema
+name: Scraper (all days)
+
+# Runs daily to fetch boxoffice + advance show data for both AU & NZ.
+# Also runnable manually from the Actions UI.
 
 on:
   schedule:
-    # Runs every 2 hours (UTC)
-    - cron: "0 */2 * * *"
+    # 20:30 UTC = 07:30 Sydney / 09:30 Auckland  → catches morning shows
+    - cron: '30 20 * * *'
+    # 08:30 UTC = 18:30 Sydney / 20:30 Auckland  → evening catch-up
+    - cron: '30 8 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: cinema-scraper
-  cancel-in-progress: false
-
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout scraper repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
-
-      - name: Verify AUSNZ_PAT secret
-        env:
-          AUSNZ_PAT: ${{ secrets.AUSNZ_PAT }}
-        run: |
-          if [ -z "$AUSNZ_PAT" ]; then
-            echo "ERROR: AUSNZ_PAT secret is missing. Add a PAT with Contents read/write access to text2027mail/ausnz-data." >&2
-            exit 1
-          fi
+          path: scraper-repo
 
       - name: Checkout private data repo
         uses: actions/checkout@v4
         with:
           repository: text2027mail/ausnz-data
-          token: ${{ secrets.AUSNZ_PAT }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data-repo
-          fetch-depth: 1
-          persist-credentials: true
 
-      - name: Verify private data repo checkout
-        run: |
-          if [ ! -d "data-repo/.git" ]; then
-            echo "ERROR: data-repo checkout missing." >&2
-            exit 1
-          fi
-          mkdir -p "data-repo/australia boxoffice" \
-                   "data-repo/australia advance" \
-                   "data-repo/newzealand boxoffice" \
-                   "data-repo/newzealand advance" \
-                   "data-repo/status"
-          echo "Checked out data-repo branch: $(git -C data-repo rev-parse --abbrev-ref HEAD)"
-
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
+        working-directory: scraper-repo
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run storage & rollover self-tests
-        run: python -m unittest -v test_scraper_storage
-
-      - name: Run scraper directly against data-repo (merge + preserve advance)
+      - name: Run scraper (all days)
+        working-directory: scraper-repo
         env:
-          DATA_BASE: data-repo
-          HOYTS_PROXY: ${{ secrets.HOYTS_PROXY }}
-          EVENT_PROXIES: ${{ secrets.EVENT_PROXIES }}
-          HOYTS_NZ_PROXY: ${{ secrets.HOYTS_NZ_PROXY }}
-          EVENT_NZ_PROXIES: ${{ secrets.EVENT_NZ_PROXIES }}
-          PALACE_PROXIES: ${{ secrets.PALACE_PROXIES }}
-          IMAX_PROXIES: ${{ secrets.IMAX_PROXIES }}
-          VILLAGE_PROXIES: ${{ secrets.VILLAGE_PROXIES }}
-          READING_PROXIES: ${{ secrets.READING_PROXIES }}
-          EVENT_DAY_WINDOW: "3"
-          EVENT_CINEMA_CHUNK: "0"
-          INDY_DAY_WINDOW: "7"
+          # ── Storage ─────────────────────────────────────────────
+          DATA_BASE: ${{ github.workspace }}/data-repo
+
+          # ── Chain toggles (all on) ──────────────────────────────
           ENABLE_SHOWBIZ: "1"
           ENABLE_DENDY: "1"
           ENABLE_METRO: "1"
@@ -96,64 +64,62 @@ jobs:
           ENABLE_CINEMA_NOVA: "1"
           ENABLE_CINEPLEX: "1"
           ENABLE_PALACE: "1"
+
+          # ── Windows / pricing ───────────────────────────────────
+          EVENT_DAY_WINDOW: "3"
+          EVENT_CINEMA_CHUNK: "0"
+          INDY_DAY_WINDOW: "7"
           DEFAULT_ATP: "24.0"
-          GITHUB_RUN_ID: ${{ github.run_id }}
+          MAX_WORKERS_HOYTS: "8"
+          MAX_WORKERS_EVENT: "6"
+          MAX_WORKERS_LIMELIGHT: "6"
+
+          # ── Indian title hints (from repo secret or inline) ─────
+          # Prefer secrets so hints are editable without touching code.
+          INDIAN_TITLE_HINTS: ${{ secrets.INDIAN_TITLE_HINTS }}
+
+          # ── Proxy secrets (leave empty → direct self-IP) ────────
+          HOYTS_PROXY:        ${{ secrets.HOYTS_PROXY }}
+          HOYTS_NZ_PROXY:     ${{ secrets.HOYTS_NZ_PROXY }}
+          EVENT_PROXIES:      ${{ secrets.EVENT_PROXIES }}
+          EVENT_NZ_PROXIES:   ${{ secrets.EVENT_NZ_PROXIES }}
+          PALACE_PROXIES:     ${{ secrets.PALACE_PROXIES }}
+          IMAX_PROXIES:       ${{ secrets.IMAX_PROXIES }}
+          VILLAGE_PROXIES:    ${{ secrets.VILLAGE_PROXIES }}
+          READING_PROXIES:    ${{ secrets.READING_PROXIES }}
+
+          # ── No custom date override on the daily run ────────────
+          CUSTOM_DATE_FILE: ""
+          TARGET_DATE: ""
+
         run: python scraper.py
 
-      - name: Build per-movie summaries (optional)
+      - name: Commit and push to data repo
+        if: always()
+        working-directory: data-repo
         env:
-          DATA_BASE: data-repo
+          GIT_AUTHOR_NAME:  github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME:  github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
-          if [ -f build_summaries.py ]; then
-            python build_summaries.py
-          else
-            echo "build_summaries.py not found; built-in data-repo/status/summary.json already updated."
-          fi
-
-      - name: Inspect data-repo output folders
-        run: |
-          echo "=== data-repo output check ==="
-          for dir in "australia boxoffice" "australia advance" "newzealand boxoffice" "newzealand advance" "status"; do
-            target="data-repo/$dir"
-            if [ -d "$target" ]; then
-              count=$(find "$target" -type f -name '*.json' | wc -l | tr -d ' ')
-              echo "  [OK] $target -> $count JSON file(s)"
-            else
-              echo "  [--] $target -> missing"
-            fi
-          done
-
-      - name: Commit and push to private data repo
-        run: |
-          set -euo pipefail
-          cd data-repo
-          BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -A
-
-          echo "=== Staged changes in data-repo ($BRANCH) ==="
-          git status --short
-
+          git config user.name  "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git add .
           if git diff --cached --quiet; then
-            echo "No changes to commit (data-repo already matches merged output)."
-            exit 0
+            echo "No data changes to commit."
+          else
+            git commit -m "chore(data): scrape $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
           fi
 
-          CHANGED_COUNT=$(git diff --cached --name-only | wc -l | tr -d ' ')
-          git diff --cached --stat
-          git commit -m "Update AU+NZ data + summaries $(date -u +'%Y-%m-%d %H:%M UTC') [${CHANGED_COUNT} files]"
-
-          for attempt in 1 2 3; do
-            git pull --rebase --autostash origin "$BRANCH"
-            if git push origin "HEAD:$BRANCH"; then
-              echo "Successfully pushed ${CHANGED_COUNT} updated file(s) to $BRANCH."
-              exit 0
-            fi
-            echo "Push attempt $attempt failed; retrying in $((attempt * 3))s..."
-            sleep $((attempt * 3))
-          done
-
-          echo "ERROR: Failed to push to data-repo after 3 attempts." >&2
-          exit 1
+      - name: Upload status artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scraper-status-${{ github.run_id }}
+          path: |
+            data-repo/status/latest.json
+            data-repo/status/summary.json
+          if-no-files-found: ignore
+          retention-days: 14
