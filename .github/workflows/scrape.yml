@@ -1,11 +1,15 @@
-name: Scrape AU & NZ Indian Cinema Box Office
+name: Scrape AUNZ Indian Cinema
 
 on:
   schedule:
-    # Runs every 3 hours (UTC). Adjust as needed.
-    - cron: "0 */3 * * *"
+    # Runs every 2 hours (UTC)
+    - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
+      data_repo:
+        description: "Private data repo (owner/repo)"
+        required: false
+        default: "text2027mail/ausnz-data"
       event_window:
         description: "Days ahead to scrape for Event Cinemas"
         required: false
@@ -14,9 +18,13 @@ on:
         description: "Days ahead to scrape for Showbiz / Dendy"
         required: false
         default: "7"
+      prune_rolled_advance:
+        description: "Remove past advance files AFTER rolling into boxoffice (0 = keep audit trail, 1 = prune)"
+        required: false
+        default: "0"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: cinema-scraper
@@ -28,10 +36,43 @@ jobs:
     timeout-minutes: 35
 
     steps:
-      - name: Checkout repository
+      - name: Checkout scraper repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Set up Python 3.11
+      - name: Verify AUSNZ_PAT secret
+        env:
+          AUSNZ_PAT: ${{ secrets.AUSNZ_PAT }}
+        run: |
+          if [ -z "$AUSNZ_PAT" ]; then
+            echo "ERROR: AUSNZ_PAT secret is missing. Add a PAT with Contents read/write access to the private data repo." >&2
+            exit 1
+          fi
+
+      - name: Checkout private data repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.data_repo || vars.DATA_REPO || 'text2027mail/ausnz-data' }}
+          token: ${{ secrets.AUSNZ_PAT }}
+          path: data-repo
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Verify private data repo checkout
+        run: |
+          if [ ! -d "data-repo/.git" ]; then
+            echo "ERROR: data-repo checkout missing." >&2
+            exit 1
+          fi
+          mkdir -p "data-repo/australia boxoffice" \
+                   "data-repo/australia advance" \
+                   "data-repo/newzealand boxoffice" \
+                   "data-repo/newzealand advance" \
+                   "data-repo/status"
+          echo "Checked out data-repo branch: $(git -C data-repo rev-parse --abbrev-ref HEAD)"
+
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -42,32 +83,85 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run merged AU + NZ scraper
+      - name: Run storage & rollover self-tests
+        run: python -m unittest -v test_scraper_storage
+
+      - name: Run scraper directly against data-repo (merge + rollover)
         env:
+          DATA_BASE: data-repo
           HOYTS_PROXY: ${{ secrets.HOYTS_PROXY }}
-          HOYTS_NZ_PROXY: ${{ secrets.HOYTS_NZ_PROXY }}
           EVENT_PROXIES: ${{ secrets.EVENT_PROXIES }}
+          HOYTS_NZ_PROXY: ${{ secrets.HOYTS_NZ_PROXY }}
           EVENT_NZ_PROXIES: ${{ secrets.EVENT_NZ_PROXIES }}
+          PALACE_PROXIES: ${{ secrets.PALACE_PROXIES }}
+          VILLAGE_PROXIES: ${{ secrets.VILLAGE_PROXIES }}
+          READING_PROXIES: ${{ secrets.READING_PROXIES }}
           EVENT_DAY_WINDOW: ${{ github.event.inputs.event_window || '3' }}
+          EVENT_CINEMA_CHUNK: "0"
           INDY_DAY_WINDOW: ${{ github.event.inputs.indy_window || '7' }}
           ENABLE_SHOWBIZ: "1"
           ENABLE_DENDY: "1"
           ENABLE_LIMELIGHT: "1"
           ENABLE_PALACE: "1"
-          PALACE_PROXIES: ${{ secrets.PALACE_PROXIES }}
-          VILLAGE_PROXIES: ${{ secrets.VILLAGE_PROXIES }}
-          READING_PROXIES: ${{ secrets.READING_PROXIES }}
+          PRUNE_ROLLED_ADVANCE: ${{ github.event.inputs.prune_rolled_advance || '0' }}
           DEFAULT_ATP: "24.0"
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: python scraper.py
 
-      - name: Commit updated JSON snapshots
+      - name: Build per-movie summaries (optional)
+        env:
+          DATA_BASE: data-repo
         run: |
+          if [ -f build_summaries.py ]; then
+            python build_summaries.py
+          else
+            echo "build_summaries.py not found; built-in data-repo/status/summary.json already updated."
+          fi
+
+      - name: Inspect data-repo output folders
+        run: |
+          echo "=== data-repo output check ==="
+          for dir in "australia boxoffice" "australia advance" "newzealand boxoffice" "newzealand advance" "status"; do
+            target="data-repo/$dir"
+            if [ -d "$target" ]; then
+              count=$(find "$target" -type f -name '*.json' | wc -l | tr -d ' ')
+              echo "  [OK] $target -> $count JSON file(s)"
+            else
+              echo "  [--] $target -> missing"
+            fi
+          done
+
+      - name: Commit and push to private data repo
+        run: |
+          set -euo pipefail
+          cd data-repo
+          BRANCH=$(git rev-parse --abbrev-ref HEAD)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "australia boxoffice" "australia advance" "newzealand boxoffice" "newzealand advance" "status" 2>/dev/null || true
+
+          git add -A
+
+          echo "=== Staged changes in data-repo ($BRANCH) ==="
+          git status --short
+
           if git diff --cached --quiet; then
-            echo "No changes to commit."
-          else
-            git commit -m "Update AU/NZ cinema data ($(date -u '+%Y-%m-%d %H:%M UTC'))"
-            git push
+            echo "No changes to commit (data-repo already matches merged output)."
+            exit 0
           fi
+
+          CHANGED_COUNT=$(git diff --cached --name-only | wc -l | tr -d ' ')
+          git diff --cached --stat
+          git commit -m "Update AU+NZ data + summaries $(date -u +'%Y-%m-%d %H:%M UTC') [${CHANGED_COUNT} files]"
+
+          for attempt in 1 2 3; do
+            git pull --rebase --autostash origin "$BRANCH"
+            if git push origin "HEAD:$BRANCH"; then
+              echo "Successfully pushed ${CHANGED_COUNT} updated file(s) to $BRANCH."
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; retrying in $((attempt * 3))s..."
+            sleep $((attempt * 3))
+          done
+
+          echo "ERROR: Failed to push to data-repo after 3 attempts." >&2
+          exit 1
