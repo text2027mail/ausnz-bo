@@ -84,29 +84,106 @@ INDY_CHAINS: Dict[str, Dict] = {
     "S": {
         "label": "Showbiz Cinemas",
         "country": "AU",
-        "graphql_url": "https://ballarat.showbizcinemas.com.au/graphql",
-        "circuit_id": "2",
+        "graphql_url": "https://api-au.indy.systems/graphql",
         "sites": [
-            ("29", "Ballarat Cinemas"),
-            ("2", "Swan Hill"),
-            ("44", "Waverley"),
+            ("2", "29", "Ballarat Cinemas"),
+            ("2", "2", "Swan Hill"),
+            ("2", "44", "Waverley"),
         ],
         "env_flag": "ENABLE_SHOWBIZ",
     },
     "D": {
         "label": "Dendy Cinemas",
         "country": "AU",
-        "graphql_url": "https://newtown.dendy.com.au/graphql",
-        "circuit_id": "15",
+        "graphql_url": "https://api-au.indy.systems/graphql",
         "sites": [
-            ("36", "Dendy Newtown"),
-            ("34", "Dendy Canberra"),
-            ("37", "Dendy Southport"),
-            ("38", "Dendy Portside"),
-            ("39", "Dendy Coorparoo"),
-            ("45", "Dendy Powerhouse"),
+            ("15", "36", "Dendy Newtown"),
+            ("15", "34", "Dendy Canberra"),
+            ("15", "37", "Dendy Southport"),
+            ("15", "38", "Dendy Portside"),
+            ("15", "39", "Dendy Coorparoo"),
+            ("15", "45", "Dendy Powerhouse"),
         ],
         "env_flag": "ENABLE_DENDY",
+    },
+    "M": {
+        "label": "Metro Cinemas",
+        "country": "AU",
+        "graphql_url": "https://api-au.indy.systems/graphql",
+        "sites": [
+            ("19", "46", "Metro Bathurst"),
+            ("19", "47", "Metro Lake Haven"),
+            ("19", "48", "Metro Burnie"),
+        ],
+        "env_flag": "ENABLE_METRO",
+    },
+    "J": {
+        "label": "Majestic / Regional Cinemas",
+        "country": "AU",
+        "graphql_url": "https://api-au.indy.systems/graphql",
+        "sites": [
+            ("3", "5", "Wynnum"),
+            ("3", "6", "Port Macquarie"),
+            ("3", "13", "Singleton"),
+            ("3", "14", "Riverside Movies"),
+            ("3", "15", "Nambucca"),
+            ("3", "16", "Sawtell"),
+            ("3", "18", "Nambour"),
+            ("3", "33", "Nelson Bay"),
+            ("3", "62", "Belgrave Armidale"),
+            ("3", "90", "Lake Haven Cinemas"),
+        ],
+        "env_flag": "ENABLE_MAJESTIC",
+    },
+    "U": {
+        "label": "AU Indy Independents",
+        "country": "AU",
+        "graphql_url": "https://api-au.indy.systems/graphql",
+        "sites": [
+            ("21", "58", "Bayside Cinemas"),
+            ("25", "67", "Lismore Cinema"),
+            ("13", "31", "Scotty's Raymond Terrace"),
+            ("4", "7", "Dumaresq St Cinema"),
+            ("12", "26", "Ace Midland Gate"),
+            ("12", "27", "Ace Rockingham"),
+        ],
+        "env_flag": "ENABLE_AU_INDY",
+    },
+    "C": {
+        "label": "Cineverse Cinemas",
+        "country": "NZ",
+        "graphql_url": "https://api-nz.indy.systems/graphql",
+        "sites": [
+            ("36", "41", "Cineverse Hastings"),
+        ],
+        "env_flag": "ENABLE_CINEVERSE_NZ",
+    },
+    "T": {
+        "label": "State Cinemas",
+        "country": "NZ",
+        "graphql_url": "https://api-nz.indy.systems/graphql",
+        "sites": [
+            ("31", "30", "State Cinemas Nelson"),
+            ("31", "32", "Suter Theatre"),
+        ],
+        "env_flag": "ENABLE_STATE_NZ",
+    },
+    "Z": {
+        "label": "NZ Indy Independents",
+        "country": "NZ",
+        "graphql_url": "https://api-nz.indy.systems/graphql",
+        "sites": [
+            ("24", "23", "Cinema 3 Pukekohe"),
+            ("34", "34", "Riviera Balclutha"),
+            ("34", "37", "Riviera Oamaru"),
+            ("37", "43", "Tivoli Cinema"),
+            ("35", "36", "WhakaMax Movies"),
+            ("30", "29", "Empire Cinema"),
+            ("28", "27", "Matakana Cinemas"),
+            ("32", "31", "The Screening Room"),
+            ("29", "28", "Tivoli Cambridge"),
+        ],
+        "env_flag": "ENABLE_NZ_INDY",
     },
 }
 
@@ -893,7 +970,7 @@ def run_indy_chain(code: str) -> Tuple[List[List], Dict]:
     seen_movies: Set[str] = set()
     dates = [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(INDY_DAY_WINDOW)]
 
-    for site_id, site_name in cfg["sites"]:
+    for circuit_id, site_id, site_name in cfg["sites"]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -901,7 +978,7 @@ def run_indy_chain(code: str) -> Tuple[List[List], Dict]:
             "Referer": f"{origin}/",
             "User-Agent": random.choice(USER_AGENTS),
             "site-id": site_id,
-            "circuit-id": cfg["circuit_id"],
+            "circuit-id": circuit_id,
             "client-type": "consumer",
         }
         for d in dates:
@@ -925,11 +1002,19 @@ def run_indy_chain(code: str) -> Tuple[List[List], Dict]:
                     rem = int(row.get("seatsRemaining") or 0)
                     total = sold + rem
                     price = parse_indy_price(row.get("priceCard"))
-                    raw_time = (row.get("time") or "").replace("Z", "")
+                    raw_time = (row.get("time") or "").strip()
+                    try:
+                        if raw_time.endswith("Z"):
+                            dt_utc = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+                            local_time = dt_utc.astimezone(tz).strftime("%Y-%m-%dT%H:%M:%S")
+                        else:
+                            local_time = raw_time[:19]
+                    except Exception:
+                        local_time = raw_time.replace("Z", "")[:19]
                     results.append([
                         mname,
                         int(row["id"]),
-                        raw_time[:19],
+                        local_time,
                         round(sold * price, 2),
                         total,
                         sold,
@@ -1441,16 +1526,17 @@ def reconcile_and_save_country(
     country_dir: str,
     today_str: str,
     live_records: List[List],
-    prune_rolled_advance: bool = False,
 ) -> Dict:
     """
     Production routing & rollover engine:
       1. Routes live records with date == today -> '<country> boxoffice/YYYY/MM-DD.json'
+         (merges existing boxoffice + ALL advance shows for date <= today + live shows).
       2. Routes live records with date >  today -> '<country> advance/YYYY/MM-DD.json'
+         (merges existing advance + live shows so no future show is ever lost).
       3. Scans ALL existing '<country> advance/YYYY/MM-DD.json' where date <= today
          (including today AND any missed past dates from skipped CI runs!) and guarantees
-         every single show from advance is merged into '<country> boxoffice/YYYY/MM-DD.json'.
-      4. Optionally removes rolled-over advance files only when PRUNE_ROLLED_ADVANCE=1.
+         every single show from advance is seeded into '<country> boxoffice/YYYY/MM-DD.json'.
+      4. NEVER deletes or modifies existing advance files during boxoffice rollover.
     """
     live_by_date: Dict[str, List[List]] = defaultdict(list)
     for rec in live_records:
@@ -1477,7 +1563,7 @@ def reconcile_and_save_country(
         "filesWritten": [],
     }
 
-    # A) Box office dates (today + any advance dates <= today)
+    # A) Box office dates (today + any advance dates <= today) — advance files kept intact!
     for date_str in all_boxoffice_dates:
         seed_records: List[List] = []
         adv_path = advance_files.get(date_str)
@@ -1486,7 +1572,7 @@ def reconcile_and_save_country(
             seed_records = list(adv_map.values())
             log(
                 f"ROLLOVER[{country_key}] {date_str}: seeding {len(seed_records)} "
-                f"advance show(s) into boxoffice",
+                f"advance show(s) into boxoffice (advance file preserved)",
                 "STEP",
             )
 
@@ -1498,10 +1584,6 @@ def reconcile_and_save_country(
         if res["written"]:
             stats["boxofficeFilesTouched"] += 1
             stats["filesWritten"].append(os.path.relpath(bo_path, get_data_base()))
-
-        if prune_rolled_advance and adv_path and os.path.exists(adv_path) and date_str < today_str:
-            os.remove(adv_path)
-            log(f"PRUNED rolled advance file: {adv_path}", "INFO")
 
     # B) Advance dates (strictly future: date > today)
     for date_str in all_advance_dates:
@@ -1595,12 +1677,11 @@ def save_run_status(chain_statuses: List[Dict], country_stats: List[Dict]) -> No
 # ==================================================================
 def main():
     started = time.time()
-    prune_rolled = os.environ.get("PRUNE_ROLLED_ADVANCE", "0").strip() == "1"
     target_date_override = os.environ.get("TARGET_DATE", "").strip()
     log(
-        f"Merged AU+NZ scraper v3 (production rollover) starting | Python {sys.version.split()[0]} "
-        f"| DATA_BASE={get_data_base()} | curl_cffi={'yes' if cffi_requests else 'no'} "
-        f"| fallback ATP={ATP} | prune={prune_rolled}",
+        f"Merged AU+NZ scraper v4 (18 chains/groups + advance-preserving rollover) starting | "
+        f"Python {sys.version.split()[0]} | DATA_BASE={get_data_base()} "
+        f"| curl_cffi={'yes' if cffi_requests else 'no'} | fallback ATP={ATP}",
         "STEP",
     )
     chain_statuses: List[Dict] = []
@@ -1668,6 +1749,30 @@ def main():
 
             chain_statuses.append(
                 probe_blocked_chain(
+                    "I", "IMAX Melbourne AU", "AU",
+                    "https://cms-api-web.imaxmelbourne.com.au/",
+                    "IMAX_PROXIES",
+                    "Cloudflare 403 on imaxmelbourne.com.au & cms-api-web; imel-digital-cdn.app.vista.co shell is 200",
+                )
+            )
+            chain_statuses.append(
+                probe_blocked_chain(
+                    "N", "Cinema Nova AU", "AU",
+                    "https://ticketing.cinemanova.com.au/Browsing/Movies/NowShowing",
+                    "NOVA_PROXIES",
+                    "Vista WebClient HTML catalog HTTP 200; seats require session-bound visSelectTickets.aspx flow",
+                )
+            )
+            chain_statuses.append(
+                probe_blocked_chain(
+                    "Q", "Cineplex QLD AU", "AU",
+                    "https://www.cineplex.com.au/MovieSessions/SouthBank",
+                    "CINEPLEX_PROXIES",
+                    "HTML sessions across 8 sites HTTP 200; seat map requires JS checkout session",
+                )
+            )
+            chain_statuses.append(
+                probe_blocked_chain(
                     "V", "Village Cinemas AU", "AU",
                     "https://api.villagecinemas.com.au/",
                     "VILLAGE_PROXIES",
@@ -1685,6 +1790,14 @@ def main():
         else:
             chain_statuses.append(
                 probe_blocked_chain(
+                    "F", "Focal Point NZ", "NZ",
+                    "https://www.focalpointcinema.co.nz/",
+                    "FOCAL_PROXIES",
+                    "Admit-One HTML ticketing HTTP 200 (perfCode links); no public JSON seat-map endpoint",
+                )
+            )
+            chain_statuses.append(
+                probe_blocked_chain(
                     "R", "Reading Cinemas NZ", "NZ",
                     "https://readingcinemas.co.nz/",
                     "READING_PROXIES",
@@ -1698,7 +1811,6 @@ def main():
             country_dir=cfg["dir"],
             today_str=today,
             live_records=records,
-            prune_rolled_advance=prune_rolled,
         )
         country_stats.append(cstats)
 
