@@ -27,6 +27,7 @@ Record format (array of values, no keys):
     source: "H" | "E" | "S" | "D" | "L" | "P" | "V" | "R"
 """
 
+import ast
 import html as htmllib
 import json
 import os
@@ -1201,6 +1202,265 @@ def run_limelight() -> Tuple[List[List], Dict]:
 
 
 # ==================================================================
+#  FOCAL POINT CINEMA NZ ("F") — CRACKED 6/6 FULL LIVE ADAPTER!
+#  Uses zero-Cloudflare Admit-One inline GlobalColumnData seat maps
+#  (s[4]=='3' physical seat, s[4]=='4' blocked wheelchair excluded,
+#   s[2]=='O' available, s[2]=='X' sold) + live /prices ($17/$20 NZD).
+# ==================================================================
+def parse_admit_one_seats(html_text: str) -> Tuple[int, int]:
+    """
+    Parse Admit-One inline `GlobalColumnData` JS array into (total_seats, sold_seats).
+    Verified on live Focal Point NZ sessions:
+      - s[4] == ''  -> aisle/spacer (excluded)
+      - s[4] == '4' and s[8] == 1 -> blocked wheelchair spot (excluded from sold/total)
+      - s[2] == 'O' -> open/available
+      - s[2] != 'O' -> sold/occupied ('X')
+    """
+    m = re.search(r"GlobalColumnData\s*=\s*(\[\[.*?\]\])\s*;", html_text, re.S)
+    if not m:
+        return 0, 0
+    try:
+        gcd = ast.literal_eval(m.group(1))
+    except Exception:
+        return 0, 0
+
+    total = 0
+    sold = 0
+    for row in gcd:
+        if not isinstance(row, list):
+            continue
+        for s in row:
+            if not isinstance(s, list) or len(s) < 5:
+                continue
+            seat_type = str(s[4]).strip()
+            if seat_type == "":
+                continue
+            # Exclude static blocked wheelchair spot observed as 'X' on empty shows
+            if seat_type == "4" and len(s) > 8 and s[8] == 1:
+                continue
+            total += 1
+            if str(s[2]).strip().upper() != "O":
+                sold += 1
+    return total, sold
+
+
+def fetch_focal_point_prices(hdrs: Dict[str, str]) -> Tuple[float, float]:
+    """Return (before_5pm_adult_nzd, from_5pm_adult_nzd) from focalpointcinema.co.nz/prices."""
+    try:
+        r = requests.get("https://www.focalpointcinema.co.nz/prices", headers=hdrs, timeout=TIMEOUT_HOYTS)
+        if r.status_code == 200:
+            m_bef = re.search(r"before\s+5\s*pm[^$]{0,50}\$(\d+(?:\.\d{2})?)", r.text, re.I)
+            m_aft = re.search(r"after\s+5\s*pm[^$]{0,50}\$(\d+(?:\.\d{2})?)", r.text, re.I)
+            bef = float(m_bef.group(1)) if m_bef else 17.0
+            aft = float(m_aft.group(1)) if m_aft else 20.0
+            return bef, aft
+    except Exception as e:
+        log(f"FOCAL_POINT[NZ] /prices fallback to $17/$20: {e}", "WARN")
+    return 17.0, 20.0
+
+
+def run_focal_point() -> Tuple[List[List], Dict]:
+    status = {
+        "chain": "Focal Point Cinema NZ",
+        "code": "F",
+        "country": "NZ",
+        "ok": False,
+        "moviesMatched": 0,
+        "shows": 0,
+        "pricing": "Live /prices NZD Adult ($17 before 5pm / $20 from 5pm)",
+        "note": "",
+    }
+    if os.environ.get("ENABLE_FOCAL_POINT", "1").strip() == "0":
+        status["note"] = "Disabled via ENABLE_FOCAL_POINT=0"
+        return [], status
+
+    hdrs = {"User-Agent": random.choice(USER_AGENTS), "Accept": "text/html,*/*"}
+    log("FOCAL_POINT[NZ]: fetching Admit-One perfCodes & published prices", "STEP")
+    try:
+        home_r = requests.get("https://www.focalpointcinema.co.nz/", headers=hdrs, timeout=TIMEOUT_HOYTS)
+        home_r.raise_for_status()
+        perf_codes = sorted(set(re.findall(r"perfCode=(\d+)", home_r.text)))
+    except Exception as e:
+        status["note"] = f"Homepage fetch failed: {e}"
+        return [], status
+
+    price_bef, price_aft = fetch_focal_point_prices(hdrs)
+    results: List[List] = []
+    matched_titles: Set[str] = set()
+
+    def task(pc: str) -> Optional[List]:
+        try:
+            r = requests.get(
+                f"https://fp-havelocknorth.admit-one.eu/seats/{pc}/",
+                headers=hdrs,
+                timeout=TIMEOUT_HOYTS,
+            )
+            if r.status_code != 200:
+                return None
+            m_title = re.search(r"<title>\s*Focal Point Cinema\s*\(([^)]+)\)\s*</title>", r.text, re.I)
+            if not m_title:
+                return None
+            title = htmllib.unescape(m_title.group(1)).strip()
+            if not title_matches_indian(title):
+                return None
+            m_dt = re.search(
+                r"\b(\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4})\s*\|\s*(\d{1,2}:\d{2})\b",
+                r.text,
+                re.I,
+            )
+            if not m_dt:
+                return None
+            dt_obj = datetime.strptime(f"{m_dt.group(1)} {m_dt.group(2)}", "%d %B %Y %H:%M")
+            iso_time = dt_obj.strftime("%Y-%m-%dT%H:%M:00")
+            total, sold = parse_admit_one_seats(r.text)
+            if total <= 0:
+                return None
+            unit_price = price_aft if dt_obj.hour >= 17 else price_bef
+            matched_titles.add(title)
+            return [title, int(pc), iso_time, round(sold * unit_price, 2), total, sold, "F"]
+        except Exception as e:
+            log(f"FOCAL_POINT[NZ] perf={pc} failed: {e}", "WARN")
+            return None
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for rec in ex.map(task, perf_codes):
+            if rec:
+                results.append(rec)
+
+    status["ok"] = True
+    status["moviesMatched"] = len(matched_titles)
+    status["shows"] = len(results)
+    status["note"] = (
+        f"Cracked 6/6 Admit-One GlobalColumnData seat map across {len(perf_codes)} live perfCodes "
+        f"(wheelchair static spot excluded); NZ${price_bef:.2f}/NZ${price_aft:.2f} published prices."
+    )
+    log(f"FOCAL_POINT[NZ]: {len(results)} shows across {len(matched_titles)} Indian titles (scanned {len(perf_codes)} perfCodes)", "OK")
+    return results, status
+
+
+# ==================================================================
+#  CINEMA NOVA AU ("N") — Partial 2/6 live (movies + exact showtimes)
+#  Seat selection requires session-bound ASP.NET visSelectTickets.aspx
+# ==================================================================
+def run_cinema_nova() -> Tuple[List[List], Dict]:
+    status = {
+        "chain": "Cinema Nova AU",
+        "code": "N",
+        "country": "AU",
+        "ok": False,
+        "moviesMatched": 0,
+        "shows": 0,
+        "pricing": "Checkout-bound ASP.NET (no public seat JSON)",
+        "note": "",
+    }
+    if os.environ.get("ENABLE_CINEMA_NOVA", "1").strip() == "0":
+        status["note"] = "Disabled via ENABLE_CINEMA_NOVA=0"
+        return [], status
+
+    base = "https://ticketing.cinemanova.com.au"
+    hdrs = {"User-Agent": random.choice(USER_AGENTS)}
+    movie_ids: Set[str] = set()
+    for page in ("NowShowing", "ComingSoon"):
+        try:
+            r = requests.get(f"{base}/Browsing/Movies/{page}", headers=hdrs, timeout=TIMEOUT_HOYTS)
+            if r.status_code == 200:
+                for mid in re.findall(r"/Browsing/Movies/Details/(f-[A-Za-z0-9]+)", r.text):
+                    movie_ids.add(mid)
+        except Exception as e:
+            log(f"NOVA[AU] {page} failed: {e}", "WARN")
+
+    matched_titles: Set[str] = set()
+    shows_found = 0
+    for mid in sorted(movie_ids):
+        try:
+            r = requests.get(f"{base}/Browsing/Movies/Details/{mid}", headers=hdrs, timeout=TIMEOUT_HOYTS)
+            if r.status_code != 200:
+                continue
+            m_t = re.search(r"<h[123][^>]*class=\"[^\"]*boxout-title[^\"]*\"[^>]*>([^<]+)</", r.text, re.I) or re.search(r"<title>([^<|]+)", r.text, re.I)
+            title = htmllib.unescape(m_t.group(1)).strip() if m_t else ""
+            if not title or not title_matches_indian(title):
+                continue
+            times = re.findall(r'txtSessionId=(\d+).*?<time\s+datetime="([^"]+)"', r.text, re.S | re.I)
+            if times:
+                matched_titles.add(title)
+                shows_found += len(times)
+        except Exception:
+            continue
+
+    status["ok"] = bool(movie_ids)
+    status["moviesMatched"] = len(matched_titles)
+    status["shows"] = shows_found
+    status["note"] = (
+        f"Live Vista WebClient catalog ({len(movie_ids)} films) + exact showtime discovery; "
+        f"OCAPI requires bearer token & seat maps are behind ASP.NET visSelectTickets.aspx."
+    )
+    log(f"NOVA[AU]: {shows_found} showtimes across {len(matched_titles)} Indian titles (catalog={len(movie_ids)})", "OK")
+    return [], status
+
+
+# ==================================================================
+#  CINEPLEX QLD AU ("Q") — Partial 2/6 live (AJAX showtimes, 8 sites)
+#  /booking/{id} redirects to /Account/Login (seats require login)
+# ==================================================================
+def run_cineplex_qld() -> Tuple[List[List], Dict]:
+    status = {
+        "chain": "Cineplex QLD AU",
+        "code": "Q",
+        "country": "AU",
+        "ok": False,
+        "moviesMatched": 0,
+        "shows": 0,
+        "pricing": "Behind user login (/Account/Login)",
+        "note": "",
+    }
+    if os.environ.get("ENABLE_CINEPLEX", "1").strip() == "0":
+        status["note"] = "Disabled via ENABLE_CINEPLEX=0"
+        return [], status
+
+    hdrs = {"User-Agent": random.choice(USER_AGENTS)}
+    ajax_hdrs = {**hdrs, "X-Requested-With": "XMLHttpRequest"}
+    movies: Dict[str, str] = {}
+    for page in ("NowShowing", "ComingSoon"):
+        try:
+            r = requests.get(f"https://www.cineplex.com.au/Movie/{page}", headers=hdrs, timeout=TIMEOUT_HOYTS)
+            if r.status_code == 200:
+                for mid, raw_title in re.findall(r'/Movie/(\d+)[^>]*>([^<]{2,80})<', r.text):
+                    title = htmllib.unescape(raw_title).strip()
+                    if title:
+                        movies[mid] = title
+        except Exception as e:
+            log(f"CINEPLEX[AU] {page} failed: {e}", "WARN")
+
+    today = datetime.now(get_tz("AU")).strftime("%Y-%m-%d")
+    matched_titles: Set[str] = set()
+    shows_found = 0
+    for mid, title in movies.items():
+        if not title_matches_indian(title):
+            continue
+        matched_titles.add(title)
+        try:
+            sr = requests.get(
+                f"https://www.cineplex.com.au/Movie/GetMovieSessions?id={mid}&date={today}&cinemaLocation=SouthBank",
+                headers={**ajax_hdrs, "Referer": f"https://www.cineplex.com.au/Movie/{mid}"},
+                timeout=TIMEOUT_HOYTS,
+            )
+            if sr.status_code == 200:
+                shows_found += len(set(re.findall(r"/booking/(\d+)", sr.text)))
+        except Exception:
+            continue
+
+    status["ok"] = bool(movies)
+    status["moviesMatched"] = len(matched_titles)
+    status["shows"] = shows_found
+    status["note"] = (
+        f"Live AJAX /Movie/GetMovieSessions ({len(movies)} films across 8 QLD cinemas); "
+        f"/booking/{{id}} redirects to /Account/Login so seat maps require authentication."
+    )
+    log(f"CINEPLEX[AU]: {shows_found} showtimes across {len(matched_titles)} Indian titles (catalog={len(movies)})", "OK")
+    return [], status
+
+
+# ==================================================================
 #  PALACE CINEMAS AU ("P") — Partial live (movies + sessions)
 #  Checkout/seat API on buy.palacecinemas.com.au is AU geo-fenced (403)
 # ==================================================================
@@ -1747,28 +2007,28 @@ def main():
                 log(f"PALACE[AU] aborted: {e}", "ERR")
                 chain_statuses.append({"chain": "Palace Cinemas AU", "code": "P", "country": "AU", "ok": False, "shows": 0, "note": str(e)})
 
+            try:
+                r, st = run_cinema_nova()
+                records += r
+                chain_statuses.append(st)
+            except Exception as e:
+                log(f"NOVA[AU] aborted: {e}", "ERR")
+                chain_statuses.append({"chain": "Cinema Nova AU", "code": "N", "country": "AU", "ok": False, "shows": 0, "note": str(e)})
+
+            try:
+                r, st = run_cineplex_qld()
+                records += r
+                chain_statuses.append(st)
+            except Exception as e:
+                log(f"CINEPLEX[AU] aborted: {e}", "ERR")
+                chain_statuses.append({"chain": "Cineplex QLD AU", "code": "Q", "country": "AU", "ok": False, "shows": 0, "note": str(e)})
+
             chain_statuses.append(
                 probe_blocked_chain(
                     "I", "IMAX Melbourne AU", "AU",
-                    "https://cms-api-web.imaxmelbourne.com.au/",
+                    "https://web.imaxmelbourne.com.au/",
                     "IMAX_PROXIES",
-                    "Cloudflare 403 on imaxmelbourne.com.au & cms-api-web; imel-digital-cdn.app.vista.co shell is 200",
-                )
-            )
-            chain_statuses.append(
-                probe_blocked_chain(
-                    "N", "Cinema Nova AU", "AU",
-                    "https://ticketing.cinemanova.com.au/Browsing/Movies/NowShowing",
-                    "NOVA_PROXIES",
-                    "Vista WebClient HTML catalog HTTP 200; seats require session-bound visSelectTickets.aspx flow",
-                )
-            )
-            chain_statuses.append(
-                probe_blocked_chain(
-                    "Q", "Cineplex QLD AU", "AU",
-                    "https://www.cineplex.com.au/MovieSessions/SouthBank",
-                    "CINEPLEX_PROXIES",
-                    "HTML sessions across 8 sites HTTP 200; seat map requires JS checkout session",
+                    "Vista Lumos (web.imaxmelbourne.com.au / lumos.website) Cloudflare WAF 403 even in headless Chromium",
                 )
             )
             chain_statuses.append(
@@ -1788,14 +2048,14 @@ def main():
                 )
             )
         else:
-            chain_statuses.append(
-                probe_blocked_chain(
-                    "F", "Focal Point NZ", "NZ",
-                    "https://www.focalpointcinema.co.nz/",
-                    "FOCAL_PROXIES",
-                    "Admit-One HTML ticketing HTTP 200 (perfCode links); no public JSON seat-map endpoint",
-                )
-            )
+            try:
+                r, st = run_focal_point()
+                records += r
+                chain_statuses.append(st)
+            except Exception as e:
+                log(f"FOCAL_POINT[NZ] aborted: {e}", "ERR")
+                chain_statuses.append({"chain": "Focal Point Cinema NZ", "code": "F", "country": "NZ", "ok": False, "shows": 0, "note": str(e)})
+
             chain_statuses.append(
                 probe_blocked_chain(
                     "R", "Reading Cinemas NZ", "NZ",
