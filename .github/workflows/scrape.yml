@@ -58,7 +58,7 @@ jobs:
           ENABLE_AU_INDY: "1"
           ENABLE_CINEVERSE_NZ: "1"
           ENABLE_STATE_NZ: "1"
-          ENABLE_NZ_INDY: "1"
+          ENABLE_NZ_INDY: "0"
           ENABLE_LIMELIGHT: "1"
           ENABLE_FOCAL_POINT: "1"
           ENABLE_CINEMA_NOVA: "1"
