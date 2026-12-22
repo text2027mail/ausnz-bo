@@ -11,3 +11,4 @@ curl-cffi>=0.7.3
 pandas>=2.2.3
 patchright>=1.49.0
 PySocks>=1.7.1
+PyYAML>=6.0.1
