@@ -5,23 +5,6 @@ on:
     # Runs every 2 hours (UTC)
     - cron: "0 */2 * * *"
   workflow_dispatch:
-    inputs:
-      data_repo:
-        description: "Private data repo (owner/repo)"
-        required: false
-        default: "text2027mail/ausnz-data"
-      event_window:
-        description: "Days ahead to scrape for Event Cinemas"
-        required: false
-        default: "3"
-      indy_window:
-        description: "Days ahead to scrape for Showbiz / Dendy"
-        required: false
-        default: "7"
-      prune_rolled_advance:
-        description: "Remove past advance files AFTER rolling into boxoffice (0 = keep audit trail, 1 = prune)"
-        required: false
-        default: "0"
 
 permissions:
   contents: read
@@ -46,14 +29,14 @@ jobs:
           AUSNZ_PAT: ${{ secrets.AUSNZ_PAT }}
         run: |
           if [ -z "$AUSNZ_PAT" ]; then
-            echo "ERROR: AUSNZ_PAT secret is missing. Add a PAT with Contents read/write access to the private data repo." >&2
+            echo "ERROR: AUSNZ_PAT secret is missing. Add a PAT with Contents read/write access to text2027mail/ausnz-data." >&2
             exit 1
           fi
 
       - name: Checkout private data repo
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.event.inputs.data_repo || vars.DATA_REPO || 'text2027mail/ausnz-data' }}
+          repository: text2027mail/ausnz-data
           token: ${{ secrets.AUSNZ_PAT }}
           path: data-repo
           fetch-depth: 1
@@ -86,7 +69,7 @@ jobs:
       - name: Run storage & rollover self-tests
         run: python -m unittest -v test_scraper_storage
 
-      - name: Run scraper directly against data-repo (merge + rollover)
+      - name: Run scraper directly against data-repo (merge + preserve advance)
         env:
           DATA_BASE: data-repo
           HOYTS_PROXY: ${{ secrets.HOYTS_PROXY }}
@@ -94,16 +77,22 @@ jobs:
           HOYTS_NZ_PROXY: ${{ secrets.HOYTS_NZ_PROXY }}
           EVENT_NZ_PROXIES: ${{ secrets.EVENT_NZ_PROXIES }}
           PALACE_PROXIES: ${{ secrets.PALACE_PROXIES }}
+          IMAX_PROXIES: ${{ secrets.IMAX_PROXIES }}
           VILLAGE_PROXIES: ${{ secrets.VILLAGE_PROXIES }}
           READING_PROXIES: ${{ secrets.READING_PROXIES }}
-          EVENT_DAY_WINDOW: ${{ github.event.inputs.event_window || '3' }}
+          EVENT_DAY_WINDOW: "3"
           EVENT_CINEMA_CHUNK: "0"
-          INDY_DAY_WINDOW: ${{ github.event.inputs.indy_window || '7' }}
+          INDY_DAY_WINDOW: "7"
           ENABLE_SHOWBIZ: "1"
           ENABLE_DENDY: "1"
+          ENABLE_METRO: "1"
+          ENABLE_MAJESTIC: "1"
+          ENABLE_AU_INDY: "1"
+          ENABLE_CINEVERSE_NZ: "1"
+          ENABLE_STATE_NZ: "1"
+          ENABLE_NZ_INDY: "1"
           ENABLE_LIMELIGHT: "1"
           ENABLE_PALACE: "1"
-          PRUNE_ROLLED_ADVANCE: ${{ github.event.inputs.prune_rolled_advance || '0' }}
           DEFAULT_ATP: "24.0"
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: python scraper.py
